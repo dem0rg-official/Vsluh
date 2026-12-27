@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-files-path name="exported_audio" path="Music/" />
+    <cache-path name="tts_cache" path="exports/" />
+</paths>
