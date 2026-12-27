@@ -39,6 +39,8 @@ fun VsluhApp(
     ttsController: TtsController,
     appSettings: AppSettings,
     initialRules: List<PronunciationRule>,
+    openDocumentIdFromNotification: String?,
+    onConsumeNotificationDocId: () -> Unit,
     onSettingsChange: (AppSettings) -> Unit,
     onPrompterActiveChange: (Boolean) -> Unit,
 ) {
@@ -75,6 +77,14 @@ fun VsluhApp(
         pronunciationRules = next
         store.savePronunciationRules(next)
         ttsController.updatePronunciationRules(next)
+    }
+
+    LaunchedEffect(openDocumentIdFromNotification, documents) {
+        val targetId = openDocumentIdFromNotification
+        if (!targetId.isNullOrBlank() && documents.any { it.id == targetId }) {
+            currentScreen = AppScreen.Prompter(targetId, autoStart = false)
+            onConsumeNotificationDocId()
+        }
     }
 
     LaunchedEffect(currentScreen) {
@@ -133,8 +143,13 @@ fun VsluhApp(
                                 )
                             },
                             onDeleteDocument = { id ->
+                                if (ttsState.activeDocumentId == id) {
+                                    ttsController.stop(resetIndex = true)
+                                }
                                 updateDocuments(documents.filterNot { it.id == id })
                             },
+                            onToggleMiniPlayer = { ttsController.togglePlayPause() },
+                            onStopMiniPlayer = { ttsController.stop(resetIndex = false) },
                             onOpenSettings = {
                                 currentScreen = AppScreen.Settings(previous = AppScreen.Library)
                             },
@@ -175,7 +190,7 @@ fun VsluhApp(
                                 },
                                 onSavePronunciationRule = { word, repl -> savePronunciationRule(word, repl) },
                                 onEditDocument = {
-                                    ttsController.stop(resetIndex = false)
+                                    ttsController.pause()
                                     currentScreen = AppScreen.Editor(
                                         document = doc,
                                         isNew = false,
@@ -183,7 +198,6 @@ fun VsluhApp(
                                     )
                                 },
                                 onOpenSettings = {
-                                    ttsController.pause()
                                     currentScreen = AppScreen.Settings(
                                         previous = AppScreen.Prompter(doc.id, autoStart = false),
                                     )

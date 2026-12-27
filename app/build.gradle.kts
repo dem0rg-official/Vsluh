@@ -12,8 +12,8 @@ android {
         applicationId = "com.vsluh.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     buildFeatures {
@@ -56,4 +56,7 @@ dependencies {
 
     // Coroutines for playback state machine & WAV export
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+
+    // MediaSession & MediaStyle lock-screen / notification player controls
+    implementation("androidx.media:media:1.7.0")
 }

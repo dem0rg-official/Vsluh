@@ -6,10 +6,12 @@ import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.PowerManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
@@ -22,11 +24,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
 enum class TtsStatus {
@@ -39,6 +45,7 @@ enum class TtsStatus {
 
 enum class PlaybackState {
     IDLE,
+    PREPARING_TRACK,
     COUNTDOWN,
     SPEAKING,
     PAUSED_BETWEEN_LINES,
@@ -50,6 +57,13 @@ data class ExportResult(
     val uri: Uri,
     val displayName: String,
     val displayPath: String,
+)
+
+data class CachedTrack(
+    val cacheKey: String,
+    val wavFile: File,
+    val durationMs: Int,
+    val lineTimings: List<TrackLineTiming>,
 )
 
 data class TtsUiState(
@@ -64,9 +78,21 @@ data class TtsUiState(
     val countdownRemaining: Int = 0,
     val currentLineIndex: Int = 0,
     val activeWordRange: IntRange? = null,
-    val wordHighlightingObserved: Boolean = false,
+    val wordHighlightingObserved: Boolean = true,
     val pauseProgress: Float = 0f,
     val pauseHint: String = "",
+
+    // Track player state (for lock screen & in-app seeking)
+    val activeDocumentId: String = "",
+    val activeDocumentTitle: String = "",
+    val activeDocumentAuthor: String = "",
+    val positionMs: Int = 0,
+    val durationMs: Int = 0,
+    val lineTimings: List<TrackLineTiming> = emptyList(),
+    val trackPrepareProgress: Float = 0f,
+    val trackPrepareText: String = "",
+
+    // WAV Export state
     val isExporting: Boolean = false,
     val exportProgress: Float = 0f,
     val exportStatusText: String = "",
@@ -81,26 +107,39 @@ class TtsController(private val appContext: Context) {
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
 
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> pause()
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                runCatching { mediaPlayer?.setVolume(0.25f, 0.25f) }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                runCatching { mediaPlayer?.setVolume(1.0f, 1.0f) }
+            }
+        }
+    }
+
     @Volatile
     private var tts: TextToSpeech? = null
+    @Volatile
+    private var mediaPlayer: MediaPlayer? = null
+
     private var currentSettings: AppSettings = AppSettings()
     private var userPronunciationRules: List<PronunciationRule> = emptyList()
-    private var currentLineMoods: Map<Int, LineMood> = emptyMap()
 
-    private var playbackJob: Job? = null
+    private var activeDocument: TextDocument? = null
+    private var activeParsed: ParsedDocument? = null
+    private var activeTrack: CachedTrack? = null
+
+    private var prepareAndPlayJob: Job? = null
+    private var tickerJob: Job? = null
     private val sessionCounter = AtomicLong(0L)
-    private val exportCounter = AtomicLong(0L)
+    private val synthCounter = AtomicLong(0L)
+    private val synthDeferreds = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
-    @Volatile
-    private var activeUtteranceDeferred: CompletableDeferred<Boolean>? = null
-
-    @Volatile
-    private var activeUtteranceId: String? = null
-
-    @Volatile
-    private var activeClause: ProsodyClause? = null
-
-    private val exportDeferreds = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+    private val tracksCacheDir: File
+        get() = File(appContext.cacheDir, "tracks").apply { mkdirs() }
 
     fun initialize(settings: AppSettings, rules: List<PronunciationRule>) {
         currentSettings = settings
@@ -112,8 +151,17 @@ class TtsController(private val appContext: Context) {
         userPronunciationRules = rules
     }
 
-    fun updateLineMoods(moods: Map<Int, LineMood>) {
-        currentLineMoods = moods
+    fun updateDocumentMetadata(document: TextDocument, parsed: ParsedDocument) {
+        if (activeDocument?.id == document.id) {
+            activeDocument = document
+            activeParsed = parsed
+            _state.update {
+                it.copy(
+                    activeDocumentTitle = document.title.ifBlank { "Без названия" },
+                    activeDocumentAuthor = document.author,
+                )
+            }
+        }
     }
 
     fun updateSettings(settings: AppSettings) {
@@ -138,7 +186,8 @@ class TtsController(private val appContext: Context) {
     }
 
     fun refreshEngine() {
-        stop()
+        val wasIdle = _state.value.playbackState == PlaybackState.IDLE
+        if (!wasIdle) return
         recreateEngine(currentSettings.ttsEnginePackage)
     }
 
@@ -205,43 +254,9 @@ class TtsController(private val appContext: Context) {
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
 
-            override fun onRangeStart(utteranceId: String?, start: Int, end: Int, frame: Int) {
-                if (utteranceId != null && utteranceId == activeUtteranceId) {
-                    val clause = activeClause
-                    if (clause != null && clause.spokenToDisplay.isNotEmpty()) {
-                        val map = clause.spokenToDisplay
-                        val safeStart = start.coerceIn(0, map.lastIndex)
-                        val safeEnd = end.coerceIn(safeStart, map.lastIndex)
-                        val dispStart = clause.displayStart + map[safeStart]
-                        val dispEnd = (clause.displayStart + map[safeEnd]).coerceAtLeast(dispStart + 1)
-                        _state.update {
-                            it.copy(
-                                activeWordRange = dispStart until dispEnd,
-                                wordHighlightingObserved = true,
-                            )
-                        }
-                    } else {
-                        val safeStart = start.coerceAtLeast(0)
-                        val safeEnd = end.coerceAtLeast(safeStart)
-                        _state.update {
-                            it.copy(
-                                activeWordRange = safeStart until safeEnd,
-                                wordHighlightingObserved = true,
-                            )
-                        }
-                    }
-                }
-            }
-
             override fun onDone(utteranceId: String?) {
-                if (utteranceId == null) return
-                if (utteranceId.startsWith("export_")) {
-                    exportDeferreds.remove(utteranceId)?.complete(true)
-                    return
-                }
-                if (utteranceId == activeUtteranceId) {
-                    _state.update { it.copy(activeWordRange = null) }
-                    activeUtteranceDeferred?.complete(true)
+                if (utteranceId != null) {
+                    synthDeferreds.remove(utteranceId)?.complete(true)
                 }
             }
 
@@ -251,21 +266,14 @@ class TtsController(private val appContext: Context) {
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                if (utteranceId == null) return
-                if (utteranceId.startsWith("export_")) {
-                    exportDeferreds.remove(utteranceId)?.complete(false)
-                    return
-                }
-                if (utteranceId == activeUtteranceId) {
-                    _state.update { it.copy(activeWordRange = null) }
-                    activeUtteranceDeferred?.complete(false)
+                if (utteranceId != null) {
+                    synthDeferreds.remove(utteranceId)?.complete(false)
                 }
             }
 
             override fun onStop(utteranceId: String?, interrupted: Boolean) {
-                if (utteranceId != null && utteranceId == activeUtteranceId) {
-                    _state.update { it.copy(activeWordRange = null) }
-                    activeUtteranceDeferred?.complete(false)
+                if (utteranceId != null) {
+                    synthDeferreds.remove(utteranceId)?.complete(false)
                 }
             }
         })
@@ -317,14 +325,9 @@ class TtsController(private val appContext: Context) {
             )
     }
 
-    /**
-     * Maps cryptic Android TTS voice identifiers (Google, RHVoice, Vocalizer, Sherpa/Piper/Silero)
-     * into clear Russian names and character descriptions.
-     */
     private fun describeVoice(rawName: String, langDisplay: String, isNetwork: Boolean): Pair<String, String> {
         val low = rawName.lowercase(Locale.ROOT)
 
-        // Google TTS Russian voices
         val googleMap = mapOf(
             "ru-ru-x-dfc" to ("Анна (Google)" to "Женский · мягкий тембр"),
             "ru-ru-x-rue" to ("Елена (Google)" to "Женский · чёткая дикция"),
@@ -332,11 +335,8 @@ class TtsController(private val appContext: Context) {
             "ru-ru-x-rud" to ("Алексей (Google)" to "Мужской · ровный тембр"),
             "ru-ru-x-ruc" to ("Мария (Google)" to "Женский · выразительный"),
         )
-        googleMap.entries.firstOrNull { low.contains(it.key) }?.let { (_, pair) ->
-            return pair.first to pair.second
-        }
+        googleMap.entries.firstOrNull { low.contains(it.key) }?.let { (_, pair) -> return pair }
 
-        // Popular RHVoice Russian voices
         val rhvoiceMap = listOf(
             "aleksandr-hq" to ("Александр HQ (RHVoice)" to "Мужской · бархатный, высокий класс"),
             "aleksandr" to ("Александр (RHVoice)" to "Мужской · классический диктор"),
@@ -355,11 +355,8 @@ class TtsController(private val appContext: Context) {
             "timofey" to ("Тимофей (RHVoice)" to "Мужской · молодой"),
             "umka" to ("Умка (RHVoice)" to "Детский · сказочный"),
         )
-        rhvoiceMap.firstOrNull { (k, _) -> low.contains(k) }?.let { (_, pair) ->
-            return pair.first to pair.second
-        }
+        rhvoiceMap.firstOrNull { (k, _) -> low.contains(k) }?.let { (_, pair) -> return pair }
 
-        // Vocalizer & Sherpa/Piper/Silero popular Russian voices
         val popularOther = listOf(
             "milena" to ("Милена" to "Женский · популярный диктор"),
             "katya" to ("Катя" to "Женский · выразительный"),
@@ -372,14 +369,9 @@ class TtsController(private val appContext: Context) {
             "kseniya" to ("Ксения (Silero)" to "Женский · мягкий"),
             "xenia" to ("Ксения (Silero)" to "Женский · чистый"),
         )
-        popularOther.firstOrNull { (k, _) -> low.contains(k) }?.let { (_, pair) ->
-            return pair.first to pair.second
-        }
+        popularOther.firstOrNull { (k, _) -> low.contains(k) }?.let { (_, pair) -> return pair }
 
-        val cleaned = rawName
-            .removeSuffix("-local")
-            .removeSuffix("-network")
-            .replace("_", " ")
+        val cleaned = rawName.removeSuffix("-local").removeSuffix("-network").replace("_", " ")
         val friendly = if (cleaned.length <= 28) cleaned else "$langDisplay · ${cleaned.takeLast(16)}"
         val detail = buildString {
             append(langDisplay)
@@ -476,12 +468,9 @@ class TtsController(private val appContext: Context) {
         }
     }
 
-    /**
-     * Speaks a quick test phrase or word using the active persona, prosody, and pronunciation rules.
-     */
     fun speakPreview(text: String, bypassRules: Boolean = false) {
         val engine = tts ?: return
-        stop()
+        pause()
         val settingsSnap = currentSettings
         val enginePkg = _state.value.activeEnginePackage
         val toSpeak = if (bypassRules) {
@@ -490,217 +479,436 @@ class TtsController(private val appContext: Context) {
             PronunciationEngine.prepareForTts(text, settingsSnap, userPronunciationRules, enginePkg).spokenText
         }
         applyBaseSpeechParams(engine, settingsSnap)
-        val previewId = "preview_${sessionCounter.incrementAndGet()}"
+        val previewId = "preview_${synthCounter.incrementAndGet()}"
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
         engine.speak(toSpeak, TextToSpeech.QUEUE_FLUSH, params, previewId)
     }
 
-    fun startPlayback(
+    // --- Audio Track Engine (Synthesize + Cache + MediaPlayer + Lock Screen Scrubber) ---
+
+    fun bindDocumentForPrompter(document: TextDocument, parsed: ParsedDocument) {
+        if (activeDocument?.id == document.id && activeTrack != null) {
+            activeDocument = document
+            activeParsed = parsed
+            return
+        }
+        // Check if cached track already exists on disk for this document with current settings so we can show its duration immediately
+        val expectedKey = computeTrackCacheKey(document, currentSettings, userPronunciationRules, _state.value.activeEnginePackage)
+        val cached = loadCachedTrack(expectedKey)
+        if (_state.value.playbackState == PlaybackState.IDLE) {
+            activeDocument = document
+            activeParsed = parsed
+            activeTrack = cached
+            val clampedLine = document.lastLineIndex.coerceIn(0, (parsed.lines.lastIndex).coerceAtLeast(0))
+            val startPos = cached?.lineTimings?.firstOrNull { it.lineIndex == clampedLine }?.startMs ?: 0
+            _state.update {
+                it.copy(
+                    activeDocumentId = document.id,
+                    activeDocumentTitle = document.title.ifBlank { "Без названия" },
+                    activeDocumentAuthor = document.author,
+                    currentLineIndex = clampedLine,
+                    positionMs = startPos,
+                    durationMs = cached?.durationMs ?: 0,
+                    lineTimings = cached?.lineTimings ?: emptyList(),
+                    activeWordRange = null,
+                )
+            }
+        }
+    }
+
+    fun startTrackPlayback(
+        document: TextDocument,
         parsed: ParsedDocument,
-        startIndex: Int,
+        startLineIndex: Int,
         withCountdown: Boolean = true,
-        lineMoods: Map<Int, LineMood> = currentLineMoods,
     ) {
         if (parsed.lines.isEmpty()) return
         val engine = tts ?: return
         val st = _state.value.status
         if (st == TtsStatus.NO_ENGINE || st == TtsStatus.ERROR || st == TtsStatus.INITIALIZING) return
 
-        currentLineMoods = lineMoods
-        val clampedStart = startIndex.coerceIn(0, parsed.lines.lastIndex)
+        val clampedLine = startLineIndex.coerceIn(0, parsed.lines.lastIndex)
+        val settingsSnap = currentSettings
+        val rulesSnap = userPronunciationRules
+        val enginePkg = _state.value.activeEnginePackage
+        val desiredKey = computeTrackCacheKey(document, settingsSnap, rulesSnap, enginePkg)
 
-        cancelPlaybackInternal(resetIndex = false)
+        activeDocument = document
+        activeParsed = parsed
+
+        // Fast path: exact track is already loaded in MediaPlayer!
+        val currentLoaded = activeTrack
+        val mp = mediaPlayer
+        if (currentLoaded != null && currentLoaded.cacheKey == desiredKey && mp != null) {
+            val targetMs = currentLoaded.lineTimings.firstOrNull { it.lineIndex == clampedLine }?.startMs ?: 0
+            if (withCountdown && settingsSnap.countdownSeconds > 0 && _state.value.playbackState == PlaybackState.IDLE) {
+                launchCountdownThenPlay(document, currentLoaded, targetMs, clampedLine, settingsSnap.countdownSeconds)
+            } else {
+                playLoadedMediaPlayer(document, currentLoaded, targetMs, clampedLine)
+            }
+            return
+        }
+
+        // Otherwise load from cache or synthesize offline WAV track with per-line timings
+        cancelJobsOnly()
+        releaseMediaPlayer()
         val sessionId = sessionCounter.incrementAndGet()
-        requestAudioFocus()
 
-        playbackJob = scope.launch {
-            if (withCountdown && currentSettings.countdownSeconds > 0) {
-                for (sec in currentSettings.countdownSeconds downTo 1) {
+        _state.update {
+            it.copy(
+                activeDocumentId = document.id,
+                activeDocumentTitle = document.title.ifBlank { "Без названия" },
+                activeDocumentAuthor = document.author,
+                currentLineIndex = clampedLine,
+                activeWordRange = null,
+            )
+        }
+
+        prepareAndPlayJob = scope.launch {
+            var track = withContext(Dispatchers.IO) { loadCachedTrack(desiredKey) }
+            if (track == null) {
+                _state.update {
+                    it.copy(
+                        playbackState = PlaybackState.PREPARING_TRACK,
+                        trackPrepareProgress = 0f,
+                        trackPrepareText = "Подготовка аудио-трека...",
+                    )
+                }
+                track = synthesizeAndCacheTrack(
+                    engine = engine,
+                    document = document,
+                    parsed = parsed,
+                    settingsSnap = settingsSnap,
+                    rulesSnap = rulesSnap,
+                    enginePkg = enginePkg,
+                    cacheKey = desiredKey,
+                    sessionId = sessionId,
+                    isExport = false,
+                )
+            }
+
+            if (sessionCounter.get() != sessionId || track == null) {
+                if (sessionCounter.get() == sessionId) {
+                    _state.update {
+                        it.copy(
+                            playbackState = PlaybackState.IDLE,
+                            trackPrepareProgress = 0f,
+                            trackPrepareText = "",
+                        )
+                    }
+                }
+                return@launch
+            }
+
+            activeTrack = track
+            val preparedMp = prepareMediaPlayer(track.wavFile)
+            if (preparedMp == null || sessionCounter.get() != sessionId) {
+                _state.update { it.copy(playbackState = PlaybackState.IDLE) }
+                return@launch
+            }
+            mediaPlayer = preparedMp
+
+            val targetMs = track.lineTimings.firstOrNull { it.lineIndex == clampedLine }?.startMs ?: 0
+            if (withCountdown && settingsSnap.countdownSeconds > 0) {
+                for (sec in settingsSnap.countdownSeconds downTo 1) {
                     if (sessionCounter.get() != sessionId) return@launch
                     _state.update {
                         it.copy(
                             playbackState = PlaybackState.COUNTDOWN,
                             countdownRemaining = sec,
-                            currentLineIndex = clampedStart,
-                            activeWordRange = null,
+                            currentLineIndex = clampedLine,
+                            positionMs = targetMs,
+                            durationMs = track.durationMs,
+                            lineTimings = track.lineTimings,
+                            trackPrepareProgress = 0f,
+                            trackPrepareText = "",
                         )
                     }
                     delay(1000L)
                 }
             }
             if (sessionCounter.get() != sessionId) return@launch
-            runPlaybackLoop(engine, parsed, clampedStart, sessionId)
+            playLoadedMediaPlayer(document, track, targetMs, clampedLine)
         }
     }
 
-    private suspend fun runPlaybackLoop(
-        engine: TextToSpeech,
-        parsed: ParsedDocument,
-        startIndex: Int,
-        sessionId: Long,
+    private fun launchCountdownThenPlay(
+        document: TextDocument,
+        track: CachedTrack,
+        targetMs: Int,
+        startLine: Int,
+        seconds: Int,
     ) {
-        var idx = startIndex
-        while (idx in parsed.lines.indices && sessionCounter.get() == sessionId) {
-            val line = parsed.lines[idx]
-            val settingsNow = currentSettings
-            val mood = currentLineMoods[idx] ?: LineMood.AUTO
+        cancelJobsOnly()
+        val sessionId = sessionCounter.incrementAndGet()
+        prepareAndPlayJob = scope.launch {
+            for (sec in seconds downTo 1) {
+                if (sessionCounter.get() != sessionId) return@launch
+                _state.update {
+                    it.copy(
+                        playbackState = PlaybackState.COUNTDOWN,
+                        countdownRemaining = sec,
+                        currentLineIndex = startLine,
+                        positionMs = targetMs,
+                        durationMs = track.durationMs,
+                        lineTimings = track.lineTimings,
+                    )
+                }
+                delay(1000L)
+            }
+            if (sessionCounter.get() != sessionId) return@launch
+            playLoadedMediaPlayer(document, track, targetMs, startLine)
+        }
+    }
 
-            val plan = ProsodyEngine.buildLinePlan(
-                line = line,
-                settings = settingsNow,
-                lineMood = mood,
-                userRules = userPronunciationRules,
-                activeEnginePackage = _state.value.activeEnginePackage,
+    private fun playLoadedMediaPlayer(
+        document: TextDocument,
+        track: CachedTrack,
+        targetMs: Int,
+        startLine: Int,
+    ) {
+        val mp = mediaPlayer ?: return
+        requestAudioFocus()
+        runCatching {
+            mp.seekTo(targetMs.coerceIn(0, (track.durationMs - 10).coerceAtLeast(0)))
+            mp.setVolume(1.0f, 1.0f)
+            mp.start()
+        }
+        _state.update {
+            it.copy(
+                activeDocumentId = document.id,
+                activeDocumentTitle = document.title.ifBlank { "Без названия" },
+                activeDocumentAuthor = document.author,
+                playbackState = PlaybackState.SPEAKING,
+                countdownRemaining = 0,
+                currentLineIndex = startLine,
+                positionMs = targetMs,
+                durationMs = track.durationMs,
+                lineTimings = track.lineTimings,
+                trackPrepareProgress = 0f,
+                trackPrepareText = "",
+                pauseProgress = 0f,
+                pauseHint = "",
             )
+        }
+        VsluhPlaybackService.start(appContext)
+        startPositionTicker()
+    }
 
+    private fun prepareMediaPlayer(wavFile: File): MediaPlayer? {
+        return runCatching {
+            MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                setWakeMode(appContext, PowerManager.PARTIAL_WAKE_LOCK)
+                setDataSource(wavFile.absolutePath)
+                setOnCompletionListener {
+                    scope.launch { onTrackCompleted() }
+                }
+                prepare()
+            }
+        }.getOrNull()
+    }
+
+    private fun onTrackCompleted() {
+        val track = activeTrack ?: return
+        val mp = mediaPlayer ?: return
+        val repeat = currentSettings.repeatMode
+        if (repeat == RepeatMode.ALL) {
+            runCatching {
+                mp.seekTo(0)
+                mp.start()
+            }
             _state.update {
                 it.copy(
                     playbackState = PlaybackState.SPEAKING,
-                    countdownRemaining = 0,
-                    currentLineIndex = idx,
+                    positionMs = 0,
+                    currentLineIndex = 0,
+                    activeWordRange = null,
+                    pauseProgress = 0f,
+                )
+            }
+        } else {
+            tickerJob?.cancel()
+            abandonAudioFocus()
+            _state.update {
+                it.copy(
+                    playbackState = PlaybackState.PAUSED,
+                    positionMs = track.durationMs,
                     activeWordRange = null,
                     pauseProgress = 0f,
                     pauseHint = "",
                 )
             }
+        }
+    }
 
-            // Speak each expressive clause with dynamic prosody and micro-pauses
-            for ((clauseIdx, clause) in plan.clauses.withIndex()) {
-                if (sessionCounter.get() != sessionId) return
-                val completed = speakClauseAwait(engine, clause, sessionId, idx, clauseIdx)
-                if (!completed || sessionCounter.get() != sessionId) {
-                    return
-                }
-                if (clause.trailingMicroPauseMs > 0 && clauseIdx < plan.clauses.lastIndex) {
-                    delay(clause.trailingMicroPauseMs.toLong())
-                }
-            }
+    private fun startPositionTicker() {
+        tickerJob?.cancel()
+        tickerJob = scope.launch {
+            while (isActive) {
+                val mp = mediaPlayer
+                val track = activeTrack
+                val parsed = activeParsed
+                if (mp == null || track == null || parsed == null) break
 
-            val updatedSettings = currentSettings
-            val nextIdx = computeNextIndex(parsed, idx, updatedSettings.repeatMode)
+                val isPlaying = runCatching { mp.isPlaying }.getOrDefault(false)
+                if (!isPlaying) {
+                    delay(80L)
+                    continue
+                }
 
-            if (updatedSettings.readingMode == ReadingMode.MANUAL_STEP) {
-                _state.update {
-                    it.copy(
-                        playbackState = PlaybackState.WAITING_MANUAL_STEP,
-                        activeWordRange = null,
-                        pauseHint = if (nextIdx != null) "Повторите строку и нажмите «Дальше»" else "Конец текста",
-                    )
-                }
-                abandonAudioFocus()
-                return
-            }
+                val pos = runCatching { mp.currentPosition }.getOrDefault(0).coerceIn(0, track.durationMs)
+                val timing = findTimingAt(track.lineTimings, pos)
+                val settingsNow = currentSettings
 
-            if (nextIdx == null) {
-                _state.update {
-                    it.copy(
-                        playbackState = PlaybackState.IDLE,
-                        activeWordRange = null,
-                        pauseProgress = 0f,
-                        pauseHint = "",
-                    )
-                }
-                abandonAudioFocus()
-                return
-            }
-
-            val pauseDurationMs = plan.afterLinePauseMs
-            if (pauseDurationMs > 0) {
-                val hint = when {
-                    updatedSettings.readingMode == ReadingMode.LINE_BY_LINE -> "Повторите вслух..."
-                    line.isStanzaEnd -> "Пауза между строфами..."
-                    else -> ""
-                }
-                _state.update {
-                    it.copy(
-                        playbackState = PlaybackState.PAUSED_BETWEEN_LINES,
-                        activeWordRange = null,
-                        pauseProgress = 0f,
-                        pauseHint = hint,
-                    )
-                }
-                val startTime = System.currentTimeMillis()
-                while (sessionCounter.get() == sessionId) {
-                    val elapsed = System.currentTimeMillis() - startTime
-                    if (elapsed >= pauseDurationMs) break
+                // Check Manual Step mode: pause cleanly right after the current line finishes speaking
+                if (settingsNow.readingMode == ReadingMode.MANUAL_STEP && timing != null && pos >= timing.speechEndMs - 30) {
+                    runCatching { mp.pause() }
+                    val hasNext = timing.lineIndex < parsed.lines.lastIndex
                     _state.update {
-                        it.copy(pauseProgress = (elapsed.toFloat() / pauseDurationMs).coerceIn(0f, 1f))
+                        it.copy(
+                            playbackState = PlaybackState.WAITING_MANUAL_STEP,
+                            positionMs = timing.speechEndMs.coerceAtMost(track.durationMs),
+                            currentLineIndex = timing.lineIndex,
+                            activeWordRange = null,
+                            pauseProgress = 0f,
+                            pauseHint = if (hasNext) "Повторите строку и нажмите «Дальше»" else "Конец текста",
+                        )
                     }
-                    delay(35L)
+                    abandonAudioFocus()
+                    break
                 }
-                if (sessionCounter.get() != sessionId) return
-            }
 
-            idx = nextIdx
+                // Check RepeatMode.LINE loop
+                if (settingsNow.repeatMode == RepeatMode.LINE && timing != null && pos >= timing.endMs - 45) {
+                    runCatching { mp.seekTo(timing.startMs) }
+                    delay(40L)
+                    continue
+                }
+
+                // Check RepeatMode.STANZA loop
+                if (settingsNow.repeatMode == RepeatMode.STANZA && timing != null) {
+                    val stanzaRange = parsed.stanzaRangeForLine(timing.lineIndex)
+                    if (stanzaRange != null) {
+                        val firstT = track.lineTimings.firstOrNull { it.lineIndex == stanzaRange.first }
+                        val lastT = track.lineTimings.firstOrNull { it.lineIndex == stanzaRange.last }
+                        if (firstT != null && lastT != null && pos >= lastT.endMs - 45) {
+                            runCatching { mp.seekTo(firstT.startMs) }
+                            delay(40L)
+                            continue
+                        }
+                    }
+                }
+
+                if (timing != null) {
+                    val inPauseWindow = pos > timing.speechEndMs && timing.endMs > timing.speechEndMs
+                    val pauseProg = if (inPauseWindow) {
+                        ((pos - timing.speechEndMs).toFloat() / (timing.endMs - timing.speechEndMs)).coerceIn(0f, 1f)
+                    } else 0f
+                    val lineObj = parsed.lines.getOrNull(timing.lineIndex)
+                    val wordRange = if (!inPauseWindow && settingsNow.highlightWords && lineObj != null) {
+                        estimateWordRangeAtTime(lineObj.text, pos, timing.startMs, timing.speechEndMs)
+                    } else null
+
+                    val pHint = when {
+                        !inPauseWindow -> ""
+                        settingsNow.readingMode == ReadingMode.LINE_BY_LINE -> "Повторите вслух..."
+                        lineObj?.isStanzaEnd == true -> "Пауза между строфами..."
+                        else -> ""
+                    }
+
+                    _state.update {
+                        it.copy(
+                            playbackState = if (inPauseWindow) PlaybackState.PAUSED_BETWEEN_LINES else PlaybackState.SPEAKING,
+                            positionMs = pos,
+                            currentLineIndex = timing.lineIndex,
+                            activeWordRange = wordRange,
+                            pauseProgress = pauseProg,
+                            pauseHint = pHint,
+                        )
+                    }
+                } else {
+                    _state.update { it.copy(positionMs = pos) }
+                }
+
+                delay(40L)
+            }
         }
     }
 
-    private fun computeNextIndex(parsed: ParsedDocument, currentIdx: Int, repeatMode: RepeatMode): Int? {
-        return when (repeatMode) {
-            RepeatMode.LINE -> currentIdx
-            RepeatMode.STANZA -> {
-                val range = parsed.stanzaRangeForLine(currentIdx) ?: return null
-                if (currentIdx + 1 <= range.last) currentIdx + 1 else range.first
+    private fun findTimingAt(timings: List<TrackLineTiming>, posMs: Int): TrackLineTiming? {
+        if (timings.isEmpty()) return null
+        return timings.firstOrNull { posMs >= it.startMs && posMs < it.endMs }
+            ?: if (posMs < timings.first().startMs) timings.first() else timings.last()
+    }
+
+    /**
+     * Smoothly estimates the currently spoken word range across [startMs..speechEndMs]
+     * weighted by word length so word highlighting works accurately on every engine AND during seeking.
+     */
+    private fun estimateWordRangeAtTime(
+        lineText: String,
+        posMs: Int,
+        startMs: Int,
+        speechEndMs: Int,
+    ): IntRange? {
+        val duration = (speechEndMs - startMs).coerceAtLeast(1)
+        val fraction = ((posMs - startMs).toFloat() / duration).coerceIn(0f, 0.999f)
+        val words = Regex("\\S+").findAll(lineText).toList()
+        if (words.isEmpty()) return null
+        val weights = words.map { w -> (w.value.length + 1).toFloat() }
+        val totalWeight = weights.sum().coerceAtLeast(1f)
+        val target = fraction * totalWeight
+        var acc = 0f
+        for (i in words.indices) {
+            acc += weights[i]
+            if (target <= acc) {
+                return words[i].range
             }
-            RepeatMode.ALL -> {
-                if (currentIdx + 1 < parsed.lines.size) currentIdx + 1 else 0
-            }
-            RepeatMode.NONE -> {
-                if (currentIdx + 1 < parsed.lines.size) currentIdx + 1 else null
-            }
+        }
+        return words.last().range
+    }
+
+    fun seekToMs(targetMs: Int) {
+        val track = activeTrack ?: return
+        val mp = mediaPlayer
+        val clamped = targetMs.coerceIn(0, track.durationMs)
+        runCatching { mp?.seekTo(clamped) }
+        val timing = findTimingAt(track.lineTimings, clamped)
+        _state.update {
+            it.copy(
+                positionMs = clamped,
+                currentLineIndex = timing?.lineIndex ?: it.currentLineIndex,
+                activeWordRange = null,
+                pauseProgress = 0f,
+                pauseHint = "",
+            )
         }
     }
 
-    private suspend fun speakClauseAwait(
-        engine: TextToSpeech,
-        clause: ProsodyClause,
-        sessionId: Long,
-        lineIdx: Int,
-        clauseIdx: Int,
-    ): Boolean {
-        val deferred = CompletableDeferred<Boolean>()
-        val uttId = "line_${sessionId}_${lineIdx}_$clauseIdx"
-        activeClause = clause
-        activeUtteranceId = uttId
-        activeUtteranceDeferred = deferred
-
-        runCatching {
-            engine.setSpeechRate(clause.speechRate)
-            engine.setPitch(clause.pitch)
-        }
-
-        val params = Bundle().apply {
-            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, clause.volume)
-        }
-        val res = runCatching {
-            engine.speak(clause.spokenText, TextToSpeech.QUEUE_FLUSH, params, uttId)
-        }.getOrDefault(TextToSpeech.ERROR)
-
-        if (res != TextToSpeech.SUCCESS) {
-            deferred.complete(false)
-            return false
-        }
-
-        return try {
-            deferred.await()
-        } catch (_: CancellationException) {
-            false
-        }
+    fun seekByDeltaMs(deltaMs: Int) {
+        val current = _state.value.positionMs
+        seekToMs(current + deltaMs)
     }
 
     fun pause() {
-        val current = _state.value.playbackState
-        if (current == PlaybackState.IDLE || current == PlaybackState.PAUSED) return
-        sessionCounter.incrementAndGet()
-        playbackJob?.cancel()
-        playbackJob = null
-        activeUtteranceId = null
-        activeClause = null
-        activeUtteranceDeferred?.complete(false)
-        activeUtteranceDeferred = null
-        runCatching { tts?.stop() }
+        val st = _state.value.playbackState
+        if (st == PlaybackState.IDLE || st == PlaybackState.PAUSED) return
+        if (st == PlaybackState.PREPARING_TRACK || st == PlaybackState.COUNTDOWN) {
+            stop(resetIndex = false)
+            return
+        }
+        tickerJob?.cancel()
+        runCatching {
+            if (mediaPlayer?.isPlaying == true) mediaPlayer?.pause()
+        }
         abandonAudioFocus()
         _state.update {
             it.copy(
@@ -713,147 +921,388 @@ class TtsController(private val appContext: Context) {
         }
     }
 
-    fun resume(parsed: ParsedDocument) {
-        val lineIdx = _state.value.currentLineIndex.coerceIn(0, (parsed.lines.lastIndex).coerceAtLeast(0))
-        startPlayback(parsed, lineIdx, withCountdown = false)
+    fun resumeCurrent() {
+        val doc = activeDocument ?: return
+        val parsed = activeParsed ?: return
+        val track = activeTrack
+        val mp = mediaPlayer
+        val settingsSnap = currentSettings
+        val expectedKey = computeTrackCacheKey(doc, settingsSnap, userPronunciationRules, _state.value.activeEnginePackage)
+
+        // If user changed settings (e.g. voice, speed, pitch, expression) while paused, re-prepare seamlessly
+        if (track == null || mp == null || track.cacheKey != expectedKey) {
+            startTrackPlayback(doc, parsed, _state.value.currentLineIndex, withCountdown = false)
+            return
+        }
+
+        val resumePos = if (_state.value.positionMs >= track.durationMs - 100) 0 else _state.value.positionMs
+        val lineIdx = findTimingAt(track.lineTimings, resumePos)?.lineIndex ?: 0
+        playLoadedMediaPlayer(doc, track, resumePos, lineIdx)
+    }
+
+    fun togglePlayPause() {
+        when (_state.value.playbackState) {
+            PlaybackState.SPEAKING,
+            PlaybackState.PAUSED_BETWEEN_LINES,
+            PlaybackState.COUNTDOWN,
+            PlaybackState.PREPARING_TRACK -> pause()
+            PlaybackState.WAITING_MANUAL_STEP -> stepNextCurrent()
+            PlaybackState.PAUSED,
+            PlaybackState.IDLE -> resumeCurrent()
+        }
     }
 
     fun stop(resetIndex: Boolean = false) {
-        cancelPlaybackInternal(resetIndex = resetIndex)
+        sessionCounter.incrementAndGet()
+        cancelJobsOnly()
+        releaseMediaPlayer()
         abandonAudioFocus()
+        runCatching { tts?.stop() }
+        VsluhPlaybackService.stop(appContext)
         _state.update {
             it.copy(
                 playbackState = PlaybackState.IDLE,
                 countdownRemaining = 0,
                 currentLineIndex = if (resetIndex) 0 else it.currentLineIndex,
+                positionMs = if (resetIndex) 0 else it.positionMs,
                 activeWordRange = null,
                 pauseProgress = 0f,
                 pauseHint = "",
+                trackPrepareProgress = 0f,
+                trackPrepareText = "",
             )
         }
     }
 
-    fun stepNext(parsed: ParsedDocument) {
+    fun stepNextCurrent() {
+        val parsed = activeParsed ?: return
+        val doc = activeDocument ?: return
         if (parsed.lines.isEmpty()) return
-        val cur = _state.value.currentLineIndex
-        val next = (cur + 1).coerceAtMost(parsed.lines.lastIndex)
-        val wasActive = _state.value.playbackState != PlaybackState.IDLE &&
-            _state.value.playbackState != PlaybackState.PAUSED
-        if (wasActive || _state.value.playbackState == PlaybackState.WAITING_MANUAL_STEP) {
-            startPlayback(parsed, next, withCountdown = false)
-        } else {
-            _state.update { it.copy(currentLineIndex = next, activeWordRange = null) }
-        }
+        val next = (_state.value.currentLineIndex + 1).coerceAtMost(parsed.lines.lastIndex)
+        jumpToLine(doc, parsed, next, forcePlay = _state.value.playbackState != PlaybackState.IDLE && _state.value.playbackState != PlaybackState.PAUSED)
     }
 
-    fun stepPrevious(parsed: ParsedDocument) {
+    fun stepPreviousCurrent() {
+        val parsed = activeParsed ?: return
+        val doc = activeDocument ?: return
         if (parsed.lines.isEmpty()) return
-        val cur = _state.value.currentLineIndex
-        val prev = (cur - 1).coerceAtLeast(0)
-        val wasActive = _state.value.playbackState != PlaybackState.IDLE &&
-            _state.value.playbackState != PlaybackState.PAUSED
-        if (wasActive || _state.value.playbackState == PlaybackState.WAITING_MANUAL_STEP) {
-            startPlayback(parsed, prev, withCountdown = false)
+        val track = activeTrack
+        val curIdx = _state.value.currentLineIndex
+        val curTiming = track?.lineTimings?.firstOrNull { it.lineIndex == curIdx }
+        // Standard audio-track behavior: if >1.8s into current line, restart it; else go to previous line
+        val targetLine = if (curTiming != null && _state.value.positionMs - curTiming.startMs > 1800) {
+            curIdx
         } else {
-            _state.update { it.copy(currentLineIndex = prev, activeWordRange = null) }
+            (curIdx - 1).coerceAtLeast(0)
         }
+        jumpToLine(doc, parsed, targetLine, forcePlay = _state.value.playbackState != PlaybackState.IDLE && _state.value.playbackState != PlaybackState.PAUSED)
     }
 
-    fun repeatCurrentLine(parsed: ParsedDocument) {
+    fun repeatCurrentLine(document: TextDocument, parsed: ParsedDocument) {
         if (parsed.lines.isEmpty()) return
         val cur = _state.value.currentLineIndex.coerceIn(0, parsed.lines.lastIndex)
-        startPlayback(parsed, cur, withCountdown = false)
+        jumpToLine(document, parsed, cur, forcePlay = true)
     }
 
-    fun selectLine(parsed: ParsedDocument, lineIndex: Int, autoPlay: Boolean) {
+    fun jumpToLine(
+        document: TextDocument,
+        parsed: ParsedDocument,
+        lineIndex: Int,
+        forcePlay: Boolean,
+    ) {
         if (parsed.lines.isEmpty()) return
         val clamped = lineIndex.coerceIn(0, parsed.lines.lastIndex)
-        if (autoPlay) {
-            startPlayback(parsed, clamped, withCountdown = false)
+        val track = activeTrack
+        val mp = mediaPlayer
+        val expectedKey = computeTrackCacheKey(document, currentSettings, userPronunciationRules, _state.value.activeEnginePackage)
+
+        if (track != null && mp != null && track.cacheKey == expectedKey && activeDocument?.id == document.id) {
+            val targetMs = track.lineTimings.firstOrNull { it.lineIndex == clamped }?.startMs ?: 0
+            if (forcePlay || _state.value.playbackState == PlaybackState.WAITING_MANUAL_STEP) {
+                playLoadedMediaPlayer(document, track, targetMs, clamped)
+            } else {
+                seekToMs(targetMs)
+            }
+        } else if (forcePlay) {
+            startTrackPlayback(document, parsed, clamped, withCountdown = false)
         } else {
             _state.update { it.copy(currentLineIndex = clamped, activeWordRange = null) }
         }
     }
 
-    fun setCurrentLineIndexQuietly(lineIndex: Int) {
-        _state.update { it.copy(currentLineIndex = lineIndex.coerceAtLeast(0), activeWordRange = null) }
+    // --- Synthesis & Disk Cache ---
+
+    private suspend fun synthesizeAndCacheTrack(
+        engine: TextToSpeech,
+        document: TextDocument,
+        parsed: ParsedDocument,
+        settingsSnap: AppSettings,
+        rulesSnap: List<PronunciationRule>,
+        enginePkg: String,
+        cacheKey: String,
+        sessionId: Long,
+        isExport: Boolean,
+    ): CachedTrack? = withContext(Dispatchers.IO) {
+        val tempDir = File(appContext.cacheDir, "tts_synth_${System.currentTimeMillis()}").apply { mkdirs() }
+        try {
+            val segments = mutableListOf<WavStitcher.Segment>()
+            val totalLines = parsed.lines.size
+            var clipCounter = 0
+
+            for ((lineIdx, line) in parsed.lines.withIndex()) {
+                if (!isExport && sessionCounter.get() != sessionId) return@withContext null
+
+                val progress = (lineIdx.toFloat() / totalLines).coerceIn(0f, 0.92f)
+                val statusMsg = "Синтез строки ${lineIdx + 1} из $totalLines..."
+                _state.update {
+                    if (isExport) it.copy(exportProgress = progress, exportStatusText = statusMsg)
+                    else it.copy(trackPrepareProgress = progress, trackPrepareText = statusMsg)
+                }
+
+                val mood = document.lineMoods[lineIdx] ?: LineMood.AUTO
+                val plan = ProsodyEngine.buildLinePlan(
+                    line = line,
+                    settings = settingsSnap,
+                    lineMood = mood,
+                    userRules = rulesSnap,
+                    activeEnginePackage = enginePkg,
+                )
+
+                for ((cIdx, clause) in plan.clauses.withIndex()) {
+                    if (!isExport && sessionCounter.get() != sessionId) return@withContext null
+                    val clipFile = File(tempDir, "clip_${clipCounter++}.wav")
+                    runCatching {
+                        engine.setSpeechRate(clause.speechRate)
+                        engine.setPitch(clause.pitch)
+                    }
+                    val ok = synthesizeClauseToFile(engine, clause.spokenText, clause.volume, clipFile)
+                    if (!ok || !clipFile.exists() || clipFile.length() == 0L) {
+                        return@withContext null
+                    }
+                    val pauseAfter = when {
+                        cIdx < plan.clauses.lastIndex -> clause.trailingMicroPauseMs
+                        lineIdx == parsed.lines.lastIndex -> 0
+                        else -> plan.afterLinePauseMs
+                    }
+                    segments.add(
+                        WavStitcher.Segment(
+                            file = clipFile,
+                            trailingSilenceMs = pauseAfter,
+                            lineIndex = line.index,
+                            stanzaIndex = line.stanzaIndex,
+                        )
+                    )
+                }
+            }
+
+            _state.update {
+                if (isExport) it.copy(exportProgress = 0.96f, exportStatusText = "Сборка трека WAV...")
+                else it.copy(trackPrepareProgress = 0.96f, trackPrepareText = "Сборка трека...")
+            }
+
+            val finalWav = File(tracksCacheDir, "$cacheKey.wav")
+            val tempOut = File(tempDir, "stitched.wav")
+            val stitchResult = FileOutputStream(tempOut).use { fos ->
+                WavStitcher.stitchToStreamWithTimings(segments, fos)
+            }
+
+            if (stitchResult != null && tempOut.exists() && tempOut.length() > 44L) {
+                tempOut.copyTo(finalWav, overwrite = true)
+                saveCachedTrackMeta(cacheKey, stitchResult)
+                pruneTrackCache()
+                return@withContext CachedTrack(
+                    cacheKey = cacheKey,
+                    wavFile = finalWav,
+                    durationMs = stitchResult.durationMs,
+                    lineTimings = stitchResult.lineTimings,
+                )
+            }
+
+            // Fallback: single-file synthesis with proportional line timings
+            val singleFile = File(tempDir, "single.wav")
+            val fullText = parsed.lines.joinToString("\n") {
+                PronunciationEngine.prepareForTts(it.text, settingsSnap, rulesSnap, enginePkg).spokenText
+            }
+            applyBaseSpeechParams(engine, settingsSnap)
+            val singleOk = synthesizeClauseToFile(engine, fullText, 1.0f, singleFile)
+            if (!singleOk || !singleFile.exists() || singleFile.length() == 0L) {
+                return@withContext null
+            }
+            singleFile.copyTo(finalWav, overwrite = true)
+            val measuredDur = measureAudioDurationMs(finalWav)
+            val estTimings = buildProportionalTimings(parsed, measuredDur)
+            val fallbackStitch = StitchResult(measuredDur, estTimings)
+            saveCachedTrackMeta(cacheKey, fallbackStitch)
+            pruneTrackCache()
+            CachedTrack(cacheKey, finalWav, measuredDur, estTimings)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
-    /**
-     * Synthesizes the document to a WAV file offline with full expressive prosody,
-     * stress corrections, and pauses between phrases, lines, and stanzas.
-     */
+    private fun measureAudioDurationMs(file: File): Int {
+        val mp = MediaPlayer()
+        return try {
+            mp.setDataSource(file.absolutePath)
+            mp.prepare()
+            mp.duration.coerceAtLeast(1000)
+        } catch (_: Throwable) {
+            10_000
+        } finally {
+            runCatching { mp.release() }
+        }
+    }
+
+    private fun buildProportionalTimings(parsed: ParsedDocument, totalDurationMs: Int): List<TrackLineTiming> {
+        val weights = parsed.lines.map { (it.text.length + 4).toFloat() }
+        val sum = weights.sum().coerceAtLeast(1f)
+        var cursor = 0
+        return parsed.lines.mapIndexed { idx, line ->
+            val sliceMs = if (idx == parsed.lines.lastIndex) {
+                (totalDurationMs - cursor).coerceAtLeast(100)
+            } else {
+                ((weights[idx] / sum) * totalDurationMs).toInt().coerceAtLeast(200)
+            }
+            val start = cursor
+            val end = (cursor + sliceMs).coerceAtMost(totalDurationMs)
+            cursor = end
+            TrackLineTiming(
+                lineIndex = line.index,
+                stanzaIndex = line.stanzaIndex,
+                startMs = start,
+                speechEndMs = end,
+                endMs = end,
+            )
+        }
+    }
+
+    private fun saveCachedTrackMeta(cacheKey: String, result: StitchResult) {
+        val metaFile = File(tracksCacheDir, "$cacheKey.json")
+        val arr = JSONArray()
+        result.lineTimings.forEach { t ->
+            arr.put(
+                JSONObject()
+                    .put("l", t.lineIndex)
+                    .put("s", t.stanzaIndex)
+                    .put("a", t.startMs)
+                    .put("p", t.speechEndMs)
+                    .put("e", t.endMs)
+            )
+        }
+        val root = JSONObject()
+            .put("durationMs", result.durationMs)
+            .put("timings", arr)
+        metaFile.writeText(root.toString())
+    }
+
+    private fun loadCachedTrack(cacheKey: String): CachedTrack? {
+        val wavFile = File(tracksCacheDir, "$cacheKey.wav")
+        val metaFile = File(tracksCacheDir, "$cacheKey.json")
+        if (!wavFile.exists() || wavFile.length() < 44L || !metaFile.exists()) return null
+        return runCatching {
+            val root = JSONObject(metaFile.readText())
+            val durationMs = root.getInt("durationMs")
+            val arr = root.getJSONArray("timings")
+            val timings = List(arr.length()) { i ->
+                val o = arr.getJSONObject(i)
+                TrackLineTiming(
+                    lineIndex = o.getInt("l"),
+                    stanzaIndex = o.getInt("s"),
+                    startMs = o.getInt("a"),
+                    speechEndMs = o.getInt("p"),
+                    endMs = o.getInt("e"),
+                )
+            }
+            wavFile.setLastModified(System.currentTimeMillis())
+            CachedTrack(cacheKey, wavFile, durationMs, timings)
+        }.getOrNull()
+    }
+
+    private fun pruneTrackCache(maxFiles: Int = 18) {
+        val wavs = tracksCacheDir.listFiles { f -> f.extension == "wav" }?.sortedByDescending { it.lastModified() } ?: return
+        if (wavs.size <= maxFiles) return
+        wavs.drop(maxFiles).forEach { oldWav ->
+            val key = oldWav.nameWithoutExtension
+            if (activeTrack?.cacheKey != key) {
+                oldWav.delete()
+                File(tracksCacheDir, "$key.json").delete()
+            }
+        }
+    }
+
+    private fun computeTrackCacheKey(
+        document: TextDocument,
+        settings: AppSettings,
+        rules: List<PronunciationRule>,
+        enginePkg: String,
+    ): String {
+        val raw = buildString {
+            append("v2|")
+            append(document.body).append('|')
+            document.lineMoods.toSortedMap().forEach { (k, v) -> append("$k:${v.name},") }
+            append('|').append(enginePkg)
+            append('|').append(settings.ttsVoiceName)
+            append('|').append(settings.ttsLocaleTag)
+            append('|').append(String.format(Locale.US, "%.2f", settings.speechRate))
+            append('|').append(String.format(Locale.US, "%.2f", settings.pitch))
+            append('|').append(settings.expressionStyle.name)
+            append('|').append(settings.voicePersona.name)
+            append('|').append(settings.readingMode.name)
+            append('|').append(settings.linePauseMs)
+            append('|').append(settings.stanzaPauseMs)
+            append('|').append(settings.lineRepeatPauseMs)
+            append('|').append(settings.smartPunctuationPauses)
+            append('|').append(settings.autoYoEnabled)
+            append('|').append(settings.builtInPoeticDictionary)
+            append('|').append(settings.stressMode.name)
+            append('|')
+            rules.filter { it.enabled }.sortedBy { it.word.lowercase() }.forEach {
+                append(it.word).append('=').append(it.replacement).append(';')
+            }
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+        return digest.take(16).joinToString("") { "%02x".format(it) }
+    }
+
     suspend fun exportDocumentToWav(
         document: TextDocument,
         parsed: ParsedDocument,
     ): Result<ExportResult> {
         val engine = tts ?: return Result.failure(IllegalStateException("TTS-движок не инициализирован"))
-        if (parsed.lines.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Текст пуст"))
-        }
+        if (parsed.lines.isEmpty()) return Result.failure(IllegalArgumentException("Текст пуст"))
 
-        stop()
+        pause()
         val settingsSnap = currentSettings
         val rulesSnap = userPronunciationRules
         val enginePkg = _state.value.activeEnginePackage
+        val cacheKey = computeTrackCacheKey(document, settingsSnap, rulesSnap, enginePkg)
 
         _state.update {
             it.copy(
                 isExporting = true,
-                exportProgress = 0f,
-                exportStatusText = "Синтез выразительных фраз в WAV...",
+                exportProgress = 0.05f,
+                exportStatusText = "Подготовка аудиофайла WAV...",
             )
         }
 
         return withContext(Dispatchers.IO) {
-            val tempDir = File(appContext.cacheDir, "tts_synth_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
-                val segments = mutableListOf<WavStitcher.Segment>()
-                val totalLines = parsed.lines.size
-                var clipCounter = 0
-
-                for ((lineIdx, line) in parsed.lines.withIndex()) {
-                    _state.update {
-                        it.copy(
-                            exportProgress = (lineIdx.toFloat() / totalLines).coerceIn(0f, 0.92f),
-                            exportStatusText = "Синтез строки ${lineIdx + 1} из $totalLines...",
-                        )
-                    }
-                    val mood = document.lineMoods[lineIdx] ?: LineMood.AUTO
-                    val plan = ProsodyEngine.buildLinePlan(
-                        line = line,
-                        settings = settingsSnap,
-                        lineMood = mood,
-                        userRules = rulesSnap,
-                        activeEnginePackage = enginePkg,
+                var track = loadCachedTrack(cacheKey)
+                if (track == null) {
+                    track = synthesizeAndCacheTrack(
+                        engine = engine,
+                        document = document,
+                        parsed = parsed,
+                        settingsSnap = settingsSnap,
+                        rulesSnap = rulesSnap,
+                        enginePkg = enginePkg,
+                        cacheKey = cacheKey,
+                        sessionId = sessionCounter.get(),
+                        isExport = true,
                     )
-
-                    for ((cIdx, clause) in plan.clauses.withIndex()) {
-                        val clipFile = File(tempDir, "clip_${clipCounter++}.wav")
-                        runCatching {
-                            engine.setSpeechRate(clause.speechRate)
-                            engine.setPitch(clause.pitch)
-                        }
-                        val ok = synthesizeClauseToFile(engine, clause.spokenText, clause.volume, clipFile)
-                        if (!ok || !clipFile.exists() || clipFile.length() == 0L) {
-                            return@withContext Result.failure(
-                                IllegalStateException("Движок TTS не смог синтезировать строку ${lineIdx + 1}")
-                            )
-                        }
-                        val pauseAfter = when {
-                            cIdx < plan.clauses.lastIndex -> clause.trailingMicroPauseMs
-                            lineIdx == parsed.lines.lastIndex -> 0
-                            else -> plan.afterLinePauseMs
-                        }
-                        segments.add(WavStitcher.Segment(clipFile, pauseAfter))
-                    }
                 }
-
-                _state.update {
-                    it.copy(
-                        exportProgress = 0.95f,
-                        exportStatusText = "Сборка итогового WAV-файла...",
-                    )
+                if (track == null || !track.wavFile.exists()) {
+                    return@withContext Result.failure(IllegalStateException("Не удалось синтезировать WAV-файл"))
                 }
 
                 val safeTitle = document.title
@@ -866,32 +1315,11 @@ class TtsController(private val appContext: Context) {
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
                 val fileName = "${safeTitle}_$stamp.wav"
 
-                val stitchedFile = File(tempDir, "final_$fileName")
-                val stitchedOk = FileOutputStream(stitchedFile).use { fos ->
-                    WavStitcher.stitchToStream(segments, fos)
-                }
-
-                val sourceWavFile: File = if (stitchedOk) {
-                    stitchedFile
-                } else {
-                    val singleFile = File(tempDir, "single_$fileName")
-                    val fullText = parsed.lines.joinToString("\n") {
-                        PronunciationEngine.prepareForTts(it.text, settingsSnap, rulesSnap, enginePkg).spokenText
-                    }
-                    applyBaseSpeechParams(engine, settingsSnap)
-                    val singleOk = synthesizeClauseToFile(engine, fullText, 1.0f, singleFile)
-                    if (!singleOk || !singleFile.exists()) {
-                        return@withContext Result.failure(IllegalStateException("Не удалось собрать аудиофайл WAV"))
-                    }
-                    singleFile
-                }
-
-                val saved = persistWavFile(sourceWavFile, fileName)
+                val saved = persistWavFile(track.wavFile, fileName)
                 Result.success(saved)
             } catch (t: Throwable) {
                 Result.failure(t)
             } finally {
-                tempDir.deleteRecursively()
                 _state.update {
                     it.copy(
                         isExporting = false,
@@ -909,9 +1337,9 @@ class TtsController(private val appContext: Context) {
         volume: Float,
         outFile: File,
     ): Boolean {
-        val uttId = "export_${exportCounter.incrementAndGet()}"
+        val uttId = "synth_${synthCounter.incrementAndGet()}"
         val deferred = CompletableDeferred<Boolean>()
-        exportDeferreds[uttId] = deferred
+        synthDeferreds[uttId] = deferred
 
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.4f, 1.0f))
@@ -921,14 +1349,14 @@ class TtsController(private val appContext: Context) {
         }.getOrDefault(TextToSpeech.ERROR)
 
         if (res != TextToSpeech.SUCCESS) {
-            exportDeferreds.remove(uttId)
+            synthDeferreds.remove(uttId)
             return false
         }
 
         return try {
             withTimeout(45_000L) { deferred.await() }
         } catch (_: Throwable) {
-            exportDeferreds.remove(uttId)
+            synthDeferreds.remove(uttId)
             false
         }
     }
@@ -973,29 +1401,32 @@ class TtsController(private val appContext: Context) {
         )
     }
 
-    private fun cancelPlaybackInternal(resetIndex: Boolean) {
-        sessionCounter.incrementAndGet()
-        playbackJob?.cancel()
-        playbackJob = null
-        activeUtteranceId = null
-        activeClause = null
-        activeUtteranceDeferred?.complete(false)
-        activeUtteranceDeferred = null
-        runCatching { tts?.stop() }
-        if (resetIndex) {
-            _state.update { it.copy(currentLineIndex = 0, activeWordRange = null) }
+    private fun cancelJobsOnly() {
+        prepareAndPlayJob?.cancel()
+        prepareAndPlayJob = null
+        tickerJob?.cancel()
+        tickerJob = null
+    }
+
+    private fun releaseMediaPlayer() {
+        val old = mediaPlayer
+        mediaPlayer = null
+        runCatching {
+            old?.stop()
+            old?.release()
         }
     }
 
     private fun requestAudioFocus() {
         val am = audioManager ?: return
-        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
+            .setOnAudioFocusChangeListener(audioFocusListener)
             .build()
         audioFocusRequest = req
         runCatching { am.requestAudioFocus(req) }
@@ -1009,8 +1440,6 @@ class TtsController(private val appContext: Context) {
     }
 
     private fun releaseTtsInstance() {
-        cancelPlaybackInternal(resetIndex = false)
-        abandonAudioFocus()
         runCatching {
             tts?.stop()
             tts?.shutdown()
@@ -1019,11 +1448,19 @@ class TtsController(private val appContext: Context) {
     }
 
     fun release() {
+        stop()
         releaseTtsInstance()
         scope.cancel()
     }
 
     companion object {
+        fun formatTrackTime(ms: Int): String {
+            val totalSec = (ms / 1000).coerceAtLeast(0)
+            val m = totalSec / 60
+            val s = totalSec % 60
+            return String.format(Locale.US, "%d:%02d", m, s)
+        }
+
         fun openSystemTtsSettings(context: Context) {
             val intents = listOf(
                 Intent("com.android.settings.TTS_SETTINGS"),

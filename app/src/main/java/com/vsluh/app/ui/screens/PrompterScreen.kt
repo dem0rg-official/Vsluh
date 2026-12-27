@@ -98,50 +98,52 @@ fun PrompterScreen(
     var lineEditorTarget by remember { mutableStateOf<ParsedLine?>(null) }
     var didAutoStart by remember(document.id) { mutableStateOf(false) }
 
+    // Smooth scrubbing state for the audio track Slider
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubPosMs by remember { mutableStateOf(0f) }
+
     val listState = rememberLazyListState()
     val prompterHaze = remember { HazeState() }
 
-    // Keep controller synced with line moods of this document
-    LaunchedEffect(document.lineMoods) {
-        ttsController.updateLineMoods(document.lineMoods)
+    val isThisDocumentActive = ttsState.activeDocumentId == document.id
+    val displayLineIndex = if (isThisDocumentActive) {
+        ttsState.currentLineIndex.coerceIn(0, (parsed.lineCount - 1).coerceAtLeast(0))
+    } else {
+        document.lastLineIndex.coerceIn(0, (parsed.lineCount - 1).coerceAtLeast(0))
     }
 
-    // Initialize position or auto-start on open
-    LaunchedEffect(document.id, parsed.lineCount) {
-        val initialLine = document.lastLineIndex.coerceIn(0, (parsed.lineCount - 1).coerceAtLeast(0))
-        ttsController.setCurrentLineIndexQuietly(initialLine)
+    LaunchedEffect(document.id, document.body, document.lineMoods, parsed.lineCount) {
+        ttsController.updateDocumentMetadata(document, parsed)
+        ttsController.bindDocumentForPrompter(document, parsed)
         if (autoStart && !didAutoStart && parsed.lineCount > 0 && ttsState.status == TtsStatus.READY) {
             didAutoStart = true
-            ttsController.startPlayback(parsed, startIndex = 0, withCountdown = true, lineMoods = document.lineMoods)
+            ttsController.startTrackPlayback(document, parsed, startLineIndex = 0, withCountdown = true)
         }
     }
 
-    LaunchedEffect(ttsState.currentLineIndex) {
-        if (parsed.lineCount > 0) {
-            onSaveLastLine(ttsState.currentLineIndex)
+    LaunchedEffect(displayLineIndex, isThisDocumentActive) {
+        if (isThisDocumentActive && parsed.lineCount > 0) {
+            onSaveLastLine(displayLineIndex)
         }
     }
 
-    // Smooth auto-scroll keeping the active line near the vertical sweet spot
-    LaunchedEffect(ttsState.currentLineIndex, ttsState.playbackState) {
-        val rowIdx = lineIndexToRowIndex[ttsState.currentLineIndex] ?: return@LaunchedEffect
+    LaunchedEffect(displayLineIndex, ttsState.playbackState) {
+        val rowIdx = lineIndexToRowIndex[displayLineIndex] ?: return@LaunchedEffect
         val viewportHeight = listState.layoutInfo.viewportSize.height
         val offset = if (viewportHeight > 0) -(viewportHeight / 4) else -180
         listState.animateScrollToItem(index = rowIdx, scrollOffset = offset)
     }
 
-    DisposableEffect(document.id) {
-        onDispose {
-            ttsController.stop(resetIndex = false)
-        }
-    }
+    val isActivePlayback = isThisDocumentActive && (
+        ttsState.playbackState == PlaybackState.SPEAKING ||
+            ttsState.playbackState == PlaybackState.PAUSED_BETWEEN_LINES ||
+            ttsState.playbackState == PlaybackState.COUNTDOWN ||
+            ttsState.playbackState == PlaybackState.PREPARING_TRACK
+        )
 
-    val isActivePlayback = ttsState.playbackState == PlaybackState.SPEAKING ||
-        ttsState.playbackState == PlaybackState.PAUSED_BETWEEN_LINES ||
-        ttsState.playbackState == PlaybackState.COUNTDOWN
-
-    val activeLine = parsed.lines.getOrNull(ttsState.currentLineIndex)
+    val activeLine = parsed.lines.getOrNull(displayLineIndex)
     val activeStanzaIdx = activeLine?.stanzaIndex ?: 0
+    val hasTrackTimeline = isThisDocumentActive && ttsState.durationMs > 0
 
     Scaffold(
         containerColor = Color.Transparent,
@@ -149,7 +151,7 @@ fun PrompterScreen(
         snackbarHost = {
             SnackbarHost(
                 hostState = snackbarHostState,
-                modifier = Modifier.padding(bottom = 148.dp),
+                modifier = Modifier.padding(bottom = 190.dp),
             )
         },
     ) { padding ->
@@ -189,7 +191,7 @@ fun PrompterScreen(
                         start = 14.dp,
                         end = 14.dp,
                         top = 104.dp,
-                        bottom = if (showQuickTuning) 420.dp else 220.dp,
+                        bottom = if (showQuickTuning) 460.dp else 260.dp,
                     ),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -206,7 +208,7 @@ fun PrompterScreen(
 
                     item(key = "stress_tip_hint") {
                         Text(
-                            text = "Удерживайте любую строку, чтобы поправить ударение или интонацию",
+                            text = "Воспроизводится как трек (работает с погашенным экраном) · Удерживайте строку для ударений",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                             textAlign = TextAlign.Center,
@@ -256,10 +258,10 @@ fun PrompterScreen(
 
                             is PrompterRowItem.LineRow -> {
                                 val line = item.line
-                                val isCurrent = line.index == ttsState.currentLineIndex
-                                val isSpeakingThis = isCurrent && ttsState.playbackState == PlaybackState.SPEAKING
-                                val isPausingAfterThis = isCurrent && ttsState.playbackState == PlaybackState.PAUSED_BETWEEN_LINES
-                                val isWaitingManual = isCurrent && ttsState.playbackState == PlaybackState.WAITING_MANUAL_STEP
+                                val isCurrent = line.index == displayLineIndex
+                                val isSpeakingThis = isThisDocumentActive && isCurrent && ttsState.playbackState == PlaybackState.SPEAKING
+                                val isPausingAfterThis = isThisDocumentActive && isCurrent && ttsState.playbackState == PlaybackState.PAUSED_BETWEEN_LINES
+                                val isWaitingManual = isThisDocumentActive && isCurrent && ttsState.playbackState == PlaybackState.WAITING_MANUAL_STEP
                                 val mood = document.lineMoods[line.index] ?: LineMood.AUTO
 
                                 PrompterLineCard(
@@ -275,7 +277,7 @@ fun PrompterScreen(
                                     isWaitingManual = isWaitingManual,
                                     onTapLine = {
                                         haptic()
-                                        ttsController.selectLine(parsed, line.index, autoPlay = true)
+                                        ttsController.jumpToLine(document, parsed, line.index, forcePlay = true)
                                     },
                                     onLongPressLine = {
                                         haptic()
@@ -284,11 +286,11 @@ fun PrompterScreen(
                                     },
                                     onManualRepeat = {
                                         haptic()
-                                        ttsController.repeatCurrentLine(parsed)
+                                        ttsController.repeatCurrentLine(document, parsed)
                                     },
                                     onManualNext = {
                                         haptic()
-                                        ttsController.stepNext(parsed)
+                                        ttsController.stepNextCurrent()
                                     },
                                 )
                             }
@@ -339,7 +341,7 @@ fun PrompterScreen(
                             Text(
                                 text = buildString {
                                     if (parsed.lineCount > 0) {
-                                        append("Строка ${(ttsState.currentLineIndex + 1).coerceAtMost(parsed.lineCount)} / ${parsed.lineCount}")
+                                        append("Строка ${(displayLineIndex + 1).coerceAtMost(parsed.lineCount)} / ${parsed.lineCount}")
                                     }
                                     if (settings.voicePersona != VoicePersona.NATURAL) {
                                         if (isNotEmpty()) append(" · ")
@@ -408,9 +410,59 @@ fun PrompterScreen(
                 }
             }
 
+            // Preparing Track Overlay (only shown briefly on first synthesis; cached afterwards!)
+            AnimatedVisibility(
+                visible = isThisDocumentActive && ttsState.playbackState == PlaybackState.PREPARING_TRACK,
+                enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.92f),
+                exit = fadeOut(tween(150)),
+                modifier = Modifier.align(Alignment.Center),
+            ) {
+                FrostedGlassSurface(
+                    shape = RoundedCornerShape(30.dp),
+                    alpha = 0.90f,
+                    hazeOverride = prompterHaze,
+                    modifier = Modifier.padding(28.dp).fillMaxWidth(0.84f),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 24.dp, vertical = 22.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.GraphicEq,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(32.dp),
+                        )
+                        Text(
+                            text = "Сборка аудио-трека",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = ttsState.trackPrepareText.ifBlank { "Синтез речи офлайн..." },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        LinearProgressIndicator(
+                            progress = { ttsState.trackPrepareProgress },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(CircleShape),
+                        )
+                        TextButton(
+                            onClick = {
+                                haptic()
+                                ttsController.stop(resetIndex = false)
+                            },
+                        ) {
+                            Text("Отмена")
+                        }
+                    }
+                }
+            }
+
             // Countdown Overlay (3... 2... 1...)
             AnimatedVisibility(
-                visible = ttsState.playbackState == PlaybackState.COUNTDOWN && ttsState.countdownRemaining > 0,
+                visible = isThisDocumentActive && ttsState.playbackState == PlaybackState.COUNTDOWN && ttsState.countdownRemaining > 0,
                 enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.85f),
                 exit = fadeOut(tween(150)) + scaleOut(targetScale = 0.9f),
                 modifier = Modifier.align(Alignment.Center),
@@ -449,10 +501,10 @@ fun PrompterScreen(
                 }
             }
 
-            // Floating Frosted Glass Bottom Playback & Expressiveness Dock
+            // Floating Frosted Glass Bottom Track Player & Expressiveness Dock
             FrostedGlassSurface(
                 shape = RoundedCornerShape(28.dp),
-                alpha = 0.84f,
+                alpha = 0.86f,
                 hazeOverride = prompterHaze,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -464,9 +516,9 @@ fun PrompterScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    // Expandable Quick Tuning Panel: Persona, Font Size, Speed, Pitch
+                    // Expandable Quick Tuning Panel: Persona, Font Size, Speed
                     AnimatedVisibility(visible = showQuickTuning) {
                         Column(
                             modifier = Modifier
@@ -497,7 +549,6 @@ fun PrompterScreen(
                                 }
                             }
 
-                            // Font size row
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -543,7 +594,6 @@ fun PrompterScreen(
                                 valueRange = 16f..44f,
                             )
 
-                            // Speech rate row
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -564,7 +614,7 @@ fun PrompterScreen(
                         }
                     }
 
-                    // Mode chips row: Expression, Reading Mode, Repeat, Quick Tuning
+                    // Mode chips row
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -572,7 +622,6 @@ fun PrompterScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        // Cycle Expression Style
                         FilterChip(
                             selected = settings.expressionStyle != ExpressionStyle.CALM,
                             onClick = {
@@ -581,13 +630,10 @@ fun PrompterScreen(
                                 val next = styles[(styles.indexOf(settings.expressionStyle) + 1) % styles.size]
                                 onUpdateSettings(settings.copy(expressionStyle = next))
                             },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp))
-                            },
+                            leadingIcon = { Icon(Icons.Rounded.AutoAwesome, null, modifier = Modifier.size(16.dp)) },
                             label = { Text(settings.expressionStyle.shortLabel, maxLines = 1, softWrap = false) },
                         )
 
-                        // Cycle Reading Mode
                         FilterChip(
                             selected = settings.readingMode != ReadingMode.CONTINUOUS,
                             onClick = {
@@ -613,7 +659,6 @@ fun PrompterScreen(
                             label = { Text(settings.readingMode.shortLabel, maxLines = 1, softWrap = false) },
                         )
 
-                        // Cycle Repeat Mode
                         FilterChip(
                             selected = settings.repeatMode != RepeatMode.NONE,
                             onClick = {
@@ -632,16 +677,13 @@ fun PrompterScreen(
                             label = { Text(settings.repeatMode.shortLabel, maxLines = 1, softWrap = false) },
                         )
 
-                        // Quick Tuning chip (Persona + Speed + Font)
                         FilterChip(
                             selected = showQuickTuning,
                             onClick = {
                                 haptic()
                                 showQuickTuning = !showQuickTuning
                             },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Tune, null, modifier = Modifier.size(16.dp))
-                            },
+                            leadingIcon = { Icon(Icons.Rounded.Tune, null, modifier = Modifier.size(16.dp)) },
                             label = {
                                 Text(
                                     "${String.format("%.2f", settings.speechRate)}x · ${settings.prompterFontSizeSp}sp",
@@ -652,7 +694,46 @@ fun PrompterScreen(
                         )
                     }
 
-                    // Transport Controls
+                    // Audio Track Scrubber (Real-time Timeline Seekbar)
+                    val shownPosMs = if (isScrubbing) scrubPosMs.toInt() else if (hasTrackTimeline) ttsState.positionMs else 0
+                    val totalDurMs = if (hasTrackTimeline) ttsState.durationMs else 1
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (hasTrackTimeline) TtsController.formatTrackTime(shownPosMs) else "0:00",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.width(34.dp),
+                        )
+                        Slider(
+                            value = shownPosMs.toFloat().coerceIn(0f, totalDurMs.toFloat()),
+                            onValueChange = { v ->
+                                isScrubbing = true
+                                scrubPosMs = v
+                            },
+                            onValueChangeFinished = {
+                                if (hasTrackTimeline) {
+                                    ttsController.seekToMs(scrubPosMs.toInt())
+                                }
+                                isScrubbing = false
+                            },
+                            valueRange = 0f..totalDurMs.toFloat().coerceAtLeast(1f),
+                            enabled = hasTrackTimeline,
+                            modifier = Modifier.weight(1f).height(28.dp),
+                        )
+                        Text(
+                            text = if (hasTrackTimeline) TtsController.formatTrackTime(totalDurMs) else "--:--",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.End,
+                            modifier = Modifier.width(34.dp),
+                        )
+                    }
+
+                    // Transport Controls: Prev Line, -5s, Play/Pause, +5s, Next Line
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -662,53 +743,60 @@ fun PrompterScreen(
                         FilledTonalIconButton(
                             onClick = {
                                 haptic()
-                                ttsController.stepPrevious(parsed)
+                                if (isThisDocumentActive) ttsController.stepPreviousCurrent()
+                                else ttsController.jumpToLine(document, parsed, (displayLineIndex - 1).coerceAtLeast(0), forcePlay = false)
                             },
                             interactionSource = prevInt,
-                            modifier = Modifier.size(44.dp).springPressScale(prevInt),
+                            modifier = Modifier.size(42.dp).springPressScale(prevInt),
                             enabled = parsed.lineCount > 0,
                         ) {
                             Icon(Icons.Rounded.SkipPrevious, "Предыдущая строка")
                         }
 
-                        val repInt = remember { MutableInteractionSource() }
+                        val rewInt = remember { MutableInteractionSource() }
                         FilledTonalIconButton(
                             onClick = {
                                 haptic()
-                                ttsController.repeatCurrentLine(parsed)
+                                if (hasTrackTimeline) ttsController.seekByDeltaMs(-5000)
+                                else ttsController.repeatCurrentLine(document, parsed)
                             },
-                            interactionSource = repInt,
-                            modifier = Modifier.size(44.dp).springPressScale(repInt),
+                            interactionSource = rewInt,
+                            modifier = Modifier.size(42.dp).springPressScale(rewInt),
                             enabled = parsed.lineCount > 0,
                         ) {
-                            Icon(Icons.Rounded.Replay, "Повторить строку")
+                            Icon(Icons.Rounded.Replay5, "Назад на 5 сек")
                         }
 
                         val playInt = remember { MutableInteractionSource() }
                         FilledIconButton(
                             onClick = {
                                 haptic()
-                                when (ttsState.playbackState) {
-                                    PlaybackState.SPEAKING,
-                                    PlaybackState.PAUSED_BETWEEN_LINES,
-                                    PlaybackState.COUNTDOWN -> ttsController.pause()
+                                if (!isThisDocumentActive) {
+                                    ttsController.startTrackPlayback(document, parsed, displayLineIndex, withCountdown = true)
+                                } else {
+                                    when (ttsState.playbackState) {
+                                        PlaybackState.SPEAKING,
+                                        PlaybackState.PAUSED_BETWEEN_LINES,
+                                        PlaybackState.COUNTDOWN,
+                                        PlaybackState.PREPARING_TRACK -> ttsController.pause()
 
-                                    PlaybackState.PAUSED -> ttsController.resume(parsed)
+                                        PlaybackState.PAUSED -> ttsController.resumeCurrent()
 
-                                    PlaybackState.WAITING_MANUAL_STEP -> ttsController.stepNext(parsed)
+                                        PlaybackState.WAITING_MANUAL_STEP -> ttsController.stepNextCurrent()
 
-                                    PlaybackState.IDLE -> ttsController.startPlayback(
-                                        parsed = parsed,
-                                        startIndex = ttsState.currentLineIndex,
-                                        withCountdown = true,
-                                        lineMoods = document.lineMoods,
-                                    )
+                                        PlaybackState.IDLE -> ttsController.startTrackPlayback(
+                                            document = document,
+                                            parsed = parsed,
+                                            startLineIndex = displayLineIndex,
+                                            withCountdown = true,
+                                        )
+                                    }
                                 }
                             },
                             interactionSource = playInt,
                             shape = CircleShape,
                             modifier = Modifier
-                                .size(58.dp)
+                                .size(56.dp)
                                 .springPressScale(playInt, pressedScale = 0.92f),
                             enabled = parsed.lineCount > 0 && ttsState.status != TtsStatus.NO_ENGINE,
                         ) {
@@ -719,27 +807,28 @@ fun PrompterScreen(
                             )
                         }
 
-                        val stopInt = remember { MutableInteractionSource() }
+                        val fwdInt = remember { MutableInteractionSource() }
                         FilledTonalIconButton(
                             onClick = {
                                 haptic()
-                                ttsController.stop(resetIndex = true)
+                                if (hasTrackTimeline) ttsController.seekByDeltaMs(5000)
                             },
-                            interactionSource = stopInt,
-                            modifier = Modifier.size(44.dp).springPressScale(stopInt),
-                            enabled = parsed.lineCount > 0,
+                            interactionSource = fwdInt,
+                            modifier = Modifier.size(42.dp).springPressScale(fwdInt),
+                            enabled = hasTrackTimeline,
                         ) {
-                            Icon(Icons.Rounded.Stop, "Стоп и в начало")
+                            Icon(Icons.Rounded.Forward5, "Вперёд на 5 сек")
                         }
 
                         val nextInt = remember { MutableInteractionSource() }
                         FilledTonalIconButton(
                             onClick = {
                                 haptic()
-                                ttsController.stepNext(parsed)
+                                if (isThisDocumentActive) ttsController.stepNextCurrent()
+                                else ttsController.jumpToLine(document, parsed, (displayLineIndex + 1).coerceAtMost(parsed.lines.lastIndex), forcePlay = false)
                             },
                             interactionSource = nextInt,
-                            modifier = Modifier.size(44.dp).springPressScale(nextInt),
+                            modifier = Modifier.size(42.dp).springPressScale(nextInt),
                             enabled = parsed.lineCount > 0,
                         ) {
                             Icon(Icons.Rounded.SkipNext, "Следующая строка")
@@ -1039,7 +1128,6 @@ private fun LineStressAndMoodDialog(
                     color = MaterialTheme.colorScheme.primary,
                 )
 
-                // 1. Line Mood selector
                 Text("Выразительность этой строки", style = MaterialTheme.typography.labelLarge)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1056,7 +1144,6 @@ private fun LineStressAndMoodDialog(
 
                 HorizontalDivider()
 
-                // 2. Interactive word stress editor
                 if (words.isNotEmpty()) {
                     Text("Выберите слово для ударения", style = MaterialTheme.typography.labelLarge)
                     Row(

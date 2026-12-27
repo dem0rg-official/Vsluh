@@ -6,9 +6,23 @@ import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
+data class TrackLineTiming(
+    val lineIndex: Int,
+    val stanzaIndex: Int,
+    val startMs: Int,
+    val speechEndMs: Int,
+    val endMs: Int,
+)
+
+data class StitchResult(
+    val durationMs: Int,
+    val lineTimings: List<TrackLineTiming>,
+)
+
 /**
  * Parses standard RIFF/WAVE PCM files produced by Android TextToSpeech.synthesizeToFile
- * and stitches multiple line clips together with exact digital silence pauses.
+ * and stitches multiple line/clause clips together with exact digital silence pauses,
+ * returning exact millisecond timestamps for every line so the track can be scrubbed freely.
  */
 object WavStitcher {
 
@@ -23,6 +37,8 @@ object WavStitcher {
     data class Segment(
         val file: File,
         val trailingSilenceMs: Int,
+        val lineIndex: Int = 0,
+        val stanzaIndex: Int = 0,
     )
 
     fun readWav(file: File): WavChunk? {
@@ -45,7 +61,6 @@ object WavStitcher {
             val chunkSize = buf.getInt(offset + 4)
             val dataStart = offset + 8
             if (chunkSize < 0 || dataStart + chunkSize > bytes.size) {
-                // Some engines write an oversized data chunk size; clamp safely for "data"
                 if (chunkId == "data" && dataStart < bytes.size) {
                     pcmData = bytes.copyOfRange(dataStart, bytes.size)
                 }
@@ -64,7 +79,6 @@ object WavStitcher {
                     pcmData = bytes.copyOfRange(dataStart, dataStart + chunkSize)
                 }
             }
-            // Chunks are word-aligned (padded to even byte boundary)
             offset = dataStart + chunkSize + (chunkSize and 1)
         }
 
@@ -75,12 +89,12 @@ object WavStitcher {
         return WavChunk(audioFormat, numChannels, sampleRate, bitsPerSample, data)
     }
 
-    fun stitchToStream(segments: List<Segment>, output: OutputStream): Boolean {
-        val parsed = mutableListOf<Pair<WavChunk, Int>>()
+    fun stitchToStreamWithTimings(segments: List<Segment>, output: OutputStream): StitchResult? {
+        val parsed = mutableListOf<Pair<WavChunk, Segment>>()
         var refFormat: WavChunk? = null
 
         for (seg in segments) {
-            val chunk = readWav(seg.file) ?: return false
+            val chunk = readWav(seg.file) ?: return null
             val ref = refFormat
             if (ref == null) {
                 refFormat = chunk
@@ -89,22 +103,42 @@ object WavStitcher {
                 chunk.numChannels != ref.numChannels ||
                 chunk.bitsPerSample != ref.bitsPerSample
             ) {
-                return false
+                return null
             }
-            parsed.add(chunk to seg.trailingSilenceMs)
+            parsed.add(chunk to seg)
         }
 
-        val fmt = refFormat ?: return false
+        val fmt = refFormat ?: return null
         val bytesPerSample = fmt.bitsPerSample / 8
         val blockAlign = fmt.numChannels * bytesPerSample
         val byteRate = fmt.sampleRate * blockAlign
+        if (byteRate <= 0) return null
 
         val combined = ByteArrayOutputStream()
+
+        // Track exact startMs, speechEndMs, and endMs per lineIndex (multiple clauses can belong to one line)
+        val lineStart = linkedMapOf<Int, Int>()
+        val lineStanza = mutableMapOf<Int, Int>()
+        val lineSpeechEnd = mutableMapOf<Int, Int>()
+        val lineEnd = mutableMapOf<Int, Int>()
+
+        var totalBytesWritten = 0L
+
         for ((index, pair) in parsed.withIndex()) {
-            val (chunk, silenceMs) = pair
+            val (chunk, seg) = pair
+            val segStartMs = ((totalBytesWritten * 1000L) / byteRate).toInt()
+            if (!lineStart.containsKey(seg.lineIndex)) {
+                lineStart[seg.lineIndex] = segStartMs
+                lineStanza[seg.lineIndex] = seg.stanzaIndex
+            }
+
             combined.write(chunk.pcmData)
-            if (index < parsed.lastIndex && silenceMs > 0) {
-                val silenceFrames = ((fmt.sampleRate.toLong() * silenceMs) / 1000L).toInt()
+            totalBytesWritten += chunk.pcmData.size
+            val afterSpeechMs = ((totalBytesWritten * 1000L) / byteRate).toInt()
+            lineSpeechEnd[seg.lineIndex] = afterSpeechMs
+
+            if (index < parsed.lastIndex && seg.trailingSilenceMs > 0) {
+                val silenceFrames = ((fmt.sampleRate.toLong() * seg.trailingSilenceMs) / 1000L).toInt()
                 val silenceBytes = silenceFrames * blockAlign
                 if (silenceBytes > 0) {
                     val silenceBuf = ByteArray(silenceBytes)
@@ -112,18 +146,23 @@ object WavStitcher {
                         silenceBuf.fill(0x80.toByte())
                     }
                     combined.write(silenceBuf)
+                    totalBytesWritten += silenceBytes
                 }
             }
+            val afterSilenceMs = ((totalBytesWritten * 1000L) / byteRate).toInt()
+            lineEnd[seg.lineIndex] = afterSilenceMs
         }
 
+        val totalDurationMs = ((totalBytesWritten * 1000L) / byteRate).toInt().coerceAtLeast(1)
         val pcmAll = combined.toByteArray()
+
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
         header.put("RIFF".toByteArray(Charsets.US_ASCII))
         header.putInt(36 + pcmAll.size)
         header.put("WAVE".toByteArray(Charsets.US_ASCII))
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
-        header.putInt(16) // PCM fmt chunk size
-        header.putShort(1) // PCM format
+        header.putInt(16)
+        header.putShort(1)
         header.putShort(fmt.numChannels.toShort())
         header.putInt(fmt.sampleRate)
         header.putInt(byteRate)
@@ -135,6 +174,21 @@ object WavStitcher {
         output.write(header.array())
         output.write(pcmAll)
         output.flush()
-        return true
+
+        val timings = lineStart.keys.map { lIdx ->
+            TrackLineTiming(
+                lineIndex = lIdx,
+                stanzaIndex = lineStanza[lIdx] ?: 0,
+                startMs = lineStart[lIdx] ?: 0,
+                speechEndMs = lineSpeechEnd[lIdx] ?: totalDurationMs,
+                endMs = lineEnd[lIdx] ?: totalDurationMs,
+            )
+        }
+
+        return StitchResult(durationMs = totalDurationMs, lineTimings = timings)
+    }
+
+    fun stitchToStream(segments: List<Segment>, output: OutputStream): Boolean {
+        return stitchToStreamWithTimings(segments, output) != null
     }
 }
