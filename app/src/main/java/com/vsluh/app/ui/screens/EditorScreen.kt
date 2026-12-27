@@ -21,6 +21,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
+import com.vsluh.app.RustCore
 import com.vsluh.app.model.*
 import com.vsluh.app.tts.PronunciationEngine
 import com.vsluh.app.ui.components.*
@@ -32,6 +33,7 @@ import kotlinx.coroutines.launch
 fun EditorScreen(
     initial: TextDocument,
     isNew: Boolean,
+    rustCore: RustCore,
     onSave: (TextDocument) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -209,7 +211,7 @@ fun EditorScreen(
                                 FilledTonalButton(
                                     onClick = {
                                         haptic()
-                                        val restored = PronunciationEngine.autoRestoreYo(bodyField.text)
+                                        val restored = PronunciationEngine.autoRestoreYo(bodyField.text, rustCore)
                                         if (restored != bodyField.text) {
                                             bodyField = TextFieldValue(restored, TextRange(restored.length))
                                             scope.launch { snackbarHostState.showSnackbar("Буквы «ё» расставлены автоматически") }
@@ -221,6 +223,25 @@ fun EditorScreen(
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                                 ) {
                                     Text("Авто-ё", maxLines = 1, softWrap = false)
+                                }
+
+                                if (rustCore.isNativeActive) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            haptic()
+                                            val stressed = PronunciationEngine.autoStressTextForDisplay(bodyField.text, rustCore)
+                                            if (stressed != bodyField.text) {
+                                                bodyField = TextFieldValue(stressed, TextRange(stressed.length))
+                                                scope.launch { snackbarHostState.showSnackbar("Ударения расставлены по словарю (Rust)") }
+                                            } else {
+                                                scope.launch { snackbarHostState.showSnackbar("Ударения уже расставлены") }
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    ) {
+                                        Text("Авто-ударения", maxLines = 1, softWrap = false)
+                                    }
                                 }
 
                                 if (bodyField.text.isNotEmpty()) {

@@ -18,6 +18,8 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import androidx.core.content.FileProvider
+import com.vsluh.app.RustCore
+import com.vsluh.app.RustMasterSegment
 import com.vsluh.app.model.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -98,7 +100,10 @@ data class TtsUiState(
     val exportStatusText: String = "",
 )
 
-class TtsController(private val appContext: Context) {
+class TtsController(
+    private val appContext: Context,
+    val rustCore: RustCore,
+) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val _state = MutableStateFlow(TtsUiState())
@@ -474,9 +479,9 @@ class TtsController(private val appContext: Context) {
         val settingsSnap = currentSettings
         val enginePkg = _state.value.activeEnginePackage
         val toSpeak = if (bypassRules) {
-            PronunciationEngine.prepareForTts(text, settingsSnap, emptyList(), enginePkg).spokenText
+            PronunciationEngine.prepareForTts(text, settingsSnap, emptyList(), enginePkg, rustCore).spokenText
         } else {
-            PronunciationEngine.prepareForTts(text, settingsSnap, userPronunciationRules, enginePkg).spokenText
+            PronunciationEngine.prepareForTts(text, settingsSnap, userPronunciationRules, enginePkg, rustCore).spokenText
         }
         applyBaseSpeechParams(engine, settingsSnap)
         val previewId = "preview_${synthCounter.incrementAndGet()}"
@@ -1046,13 +1051,14 @@ class TtsController(private val appContext: Context) {
         val tempDir = File(appContext.cacheDir, "tts_synth_${System.currentTimeMillis()}").apply { mkdirs() }
         try {
             val segments = mutableListOf<WavStitcher.Segment>()
+            val rustSegments = mutableListOf<RustMasterSegment>()
             val totalLines = parsed.lines.size
             var clipCounter = 0
 
             for ((lineIdx, line) in parsed.lines.withIndex()) {
                 if (!isExport && sessionCounter.get() != sessionId) return@withContext null
 
-                val progress = (lineIdx.toFloat() / totalLines).coerceIn(0f, 0.92f)
+                val progress = (lineIdx.toFloat() / totalLines).coerceIn(0f, 0.90f)
                 val statusMsg = "Синтез строки ${lineIdx + 1} из $totalLines..."
                 _state.update {
                     if (isExport) it.copy(exportProgress = progress, exportStatusText = statusMsg)
@@ -1066,6 +1072,7 @@ class TtsController(private val appContext: Context) {
                     lineMood = mood,
                     userRules = rulesSnap,
                     activeEnginePackage = enginePkg,
+                    rustCore = rustCore,
                 )
 
                 for ((cIdx, clause) in plan.clauses.withIndex()) {
@@ -1092,17 +1099,39 @@ class TtsController(private val appContext: Context) {
                             stanzaIndex = line.stanzaIndex,
                         )
                     )
+                    rustSegments.add(
+                        RustMasterSegment(
+                            path = clipFile.absolutePath,
+                            trailingSilenceMs = pauseAfter,
+                            lineIndex = line.index,
+                            stanzaIndex = line.stanzaIndex,
+                            gain = clause.volume,
+                        )
+                    )
                 }
             }
 
             _state.update {
-                if (isExport) it.copy(exportProgress = 0.96f, exportStatusText = "Сборка трека WAV...")
-                else it.copy(trackPrepareProgress = 0.96f, trackPrepareText = "Сборка трека...")
+                if (isExport) it.copy(exportProgress = 0.95f, exportStatusText = "Студийный мастеринг (Rust DSP)...")
+                else it.copy(trackPrepareProgress = 0.95f, trackPrepareText = "Студийный мастеринг (Rust DSP)...")
             }
 
             val finalWav = File(tracksCacheDir, "$cacheKey.wav")
             val tempOut = File(tempDir, "stitched.wav")
-            val stitchResult = FileOutputStream(tempOut).use { fos ->
+
+            // Prefer native Rust DSP masterer (silence trim + warmth EQ + compressor + stage ambience)
+            val (dspPreset, reverbMix) = resolveRustDspParams(settingsSnap)
+            val stitchResult: StitchResult? = if (rustCore.isNativeActive) {
+                rustCore.masterTrack(
+                    segments = rustSegments,
+                    outputPath = tempOut.absolutePath,
+                    preset = dspPreset,
+                    reverbMix = reverbMix,
+                    trimSilence = settingsSnap.trimTtsSilence,
+                )
+            } else {
+                null
+            } ?: FileOutputStream(tempOut).use { fos ->
                 WavStitcher.stitchToStreamWithTimings(segments, fos)
             }
 
@@ -1121,7 +1150,7 @@ class TtsController(private val appContext: Context) {
             // Fallback: single-file synthesis with proportional line timings
             val singleFile = File(tempDir, "single.wav")
             val fullText = parsed.lines.joinToString("\n") {
-                PronunciationEngine.prepareForTts(it.text, settingsSnap, rulesSnap, enginePkg).spokenText
+                PronunciationEngine.prepareForTts(it.text, settingsSnap, rulesSnap, enginePkg, rustCore).spokenText
             }
             applyBaseSpeechParams(engine, settingsSnap)
             val singleOk = synthesizeClauseToFile(engine, fullText, 1.0f, singleFile)
@@ -1237,7 +1266,7 @@ class TtsController(private val appContext: Context) {
         enginePkg: String,
     ): String {
         val raw = buildString {
-            append("v2|")
+            append("v3_rust|")
             append(document.body).append('|')
             document.lineMoods.toSortedMap().forEach { (k, v) -> append("$k:${v.name},") }
             append('|').append(enginePkg)
@@ -1254,7 +1283,11 @@ class TtsController(private val appContext: Context) {
             append('|').append(settings.smartPunctuationPauses)
             append('|').append(settings.autoYoEnabled)
             append('|').append(settings.builtInPoeticDictionary)
+            append('|').append(settings.fullStressDictionaryEnabled)
             append('|').append(settings.stressMode.name)
+            append('|').append(settings.dspAudioMode.name)
+            append('|').append(settings.stageAmbienceEnabled)
+            append('|').append(settings.trimTtsSilence)
             append('|')
             rules.filter { it.enabled }.sortedBy { it.word.lowercase() }.forEach {
                 append(it.word).append('=').append(it.replacement).append(';')
@@ -1262,6 +1295,33 @@ class TtsController(private val appContext: Context) {
         }
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.take(16).joinToString("") { "%02x".format(it) }
+    }
+
+    private fun resolveRustDspParams(settings: AppSettings): Pair<Int, Float> {
+        val preset = when (settings.dspAudioMode) {
+            DspAudioMode.OFF -> RustCore.DSP_OFF
+            DspAudioMode.CLEAR -> RustCore.DSP_CLEAR
+            DspAudioMode.WARM_POETIC -> RustCore.DSP_WARM_POETIC
+            DspAudioMode.THEATRICAL_STAGE -> RustCore.DSP_THEATRICAL_STAGE
+            DspAudioMode.LYRIC_INTIMATE -> RustCore.DSP_LYRIC_INTIMATE
+            DspAudioMode.AUTO -> when (settings.expressionStyle) {
+                ExpressionStyle.CALM -> RustCore.DSP_CLEAR
+                ExpressionStyle.POETIC -> RustCore.DSP_WARM_POETIC
+                ExpressionStyle.THEATRICAL -> RustCore.DSP_THEATRICAL_STAGE
+                ExpressionStyle.LYRIC -> RustCore.DSP_LYRIC_INTIMATE
+            }
+        }
+        val reverbMix = if (!settings.stageAmbienceEnabled || preset == RustCore.DSP_OFF) {
+            0.0f
+        } else {
+            when (preset) {
+                RustCore.DSP_THEATRICAL_STAGE -> 0.14f
+                RustCore.DSP_LYRIC_INTIMATE -> 0.10f
+                RustCore.DSP_WARM_POETIC -> 0.07f
+                else -> 0.0f
+            }
+        }
+        return preset to reverbMix
     }
 
     suspend fun exportDocumentToWav(

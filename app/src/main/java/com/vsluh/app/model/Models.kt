@@ -152,6 +152,15 @@ data class PronunciationRule(
     val enabled: Boolean = true,
 )
 
+enum class DspAudioMode(val label: String, val description: String) {
+    AUTO("Авто под стиль", "Автоматически подбирает студийный эквалайзер и теплоту голоса под стиль декламации"),
+    WARM_POETIC("Тёплый поэтический", "Мягкий бархатный тембр, выравнивание громкости и снятие металлической резкости"),
+    THEATRICAL_STAGE("Сцена / Театр", "Насыщенный грудной тембр, выраженная чёткость речи и ощущение зала"),
+    LYRIC_INTIMATE("Камерная лирика", "Деликатный тёплый звук с мягкими верхами для спокойной лирики"),
+    CLEAR("Чистая дикция", "Максимальная разборчивость речи и ровная громкость для заучивания"),
+    OFF("Выкл (сырой TTS)", "Без студийной обработки Rust DSP"),
+}
+
 data class AppSettings(
     val theme: ThemeSettings = ThemeSettings(),
     val surfaceStyle: SurfaceStyle = SurfaceStyle.FROSTED,
@@ -179,7 +188,13 @@ data class AppSettings(
     val smartPunctuationPauses: Boolean = true,
     val autoYoEnabled: Boolean = true,
     val builtInPoeticDictionary: Boolean = true,
+    val fullStressDictionaryEnabled: Boolean = true,
     val stressMode: StressMode = StressMode.AUTO,
+
+    // Native Rust DSP mastering settings
+    val dspAudioMode: DspAudioMode = DspAudioMode.AUTO,
+    val stageAmbienceEnabled: Boolean = true,
+    val trimTtsSilence: Boolean = true,
 )
 
 data class TextDocument(

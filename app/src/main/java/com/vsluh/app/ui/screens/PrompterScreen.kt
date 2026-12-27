@@ -845,6 +845,7 @@ fun PrompterScreen(
             line = targetLine,
             currentMood = document.lineMoods[targetLine.index] ?: LineMood.AUTO,
             existingRules = pronunciationRules,
+            rustCore = ttsController.rustCore,
             onPreviewText = { text -> ttsController.speakPreview(text, bypassRules = true) },
             onPreviewFullLine = { ttsController.speakPreview(targetLine.text, bypassRules = false) },
             onSelectMood = { mood ->
@@ -1090,6 +1091,7 @@ private fun LineStressAndMoodDialog(
     line: ParsedLine,
     currentMood: LineMood,
     existingRules: List<PronunciationRule>,
+    rustCore: com.vsluh.app.RustCore,
     onPreviewText: (String) -> Unit,
     onPreviewFullLine: () -> Unit,
     onSelectMood: (LineMood) -> Unit,
@@ -1169,6 +1171,28 @@ private fun LineStressAndMoodDialog(
                     }
 
                     if (selectedWord.isNotBlank()) {
+                        val dictSuggestion = remember(selectedWord) {
+                            PronunciationEngine.lookupSuggestedStress(selectedWord, rustCore)
+                        }
+                        if (dictSuggestion != null && dictSuggestion != replacement) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "Словарь (Rust):",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                AssistChip(
+                                    onClick = {
+                                        replacement = dictSuggestion
+                                        onPreviewText(dictSuggestion)
+                                    },
+                                    label = { Text(dictSuggestion, fontWeight = FontWeight.Bold) },
+                                )
+                            }
+                        }
                         Text(
                             "Нажмите на ударную гласную:",
                             style = MaterialTheme.typography.bodySmall,

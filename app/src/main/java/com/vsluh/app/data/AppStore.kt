@@ -132,6 +132,9 @@ class AppStore(context: Context) {
         val stressMode = runCatching {
             StressMode.valueOf(prefs.getString("stress_mode", StressMode.AUTO.name) ?: StressMode.AUTO.name)
         }.getOrDefault(StressMode.AUTO)
+        val dspAudioMode = runCatching {
+            DspAudioMode.valueOf(prefs.getString("dsp_audio_mode", DspAudioMode.AUTO.name) ?: DspAudioMode.AUTO.name)
+        }.getOrDefault(DspAudioMode.AUTO)
 
         return AppSettings(
             theme = ThemeSettings(mode = mode, palette = palette),
@@ -156,7 +159,11 @@ class AppStore(context: Context) {
             smartPunctuationPauses = prefs.getBoolean("smart_punctuation_pauses", true),
             autoYoEnabled = prefs.getBoolean("auto_yo_enabled", true),
             builtInPoeticDictionary = prefs.getBoolean("built_in_poetic_dictionary", true),
+            fullStressDictionaryEnabled = prefs.getBoolean("full_stress_dictionary_enabled", true),
             stressMode = stressMode,
+            dspAudioMode = dspAudioMode,
+            stageAmbienceEnabled = prefs.getBoolean("stage_ambience_enabled", true),
+            trimTtsSilence = prefs.getBoolean("trim_tts_silence", true),
         )
     }
 
@@ -185,7 +192,11 @@ class AppStore(context: Context) {
             .putBoolean("smart_punctuation_pauses", s.smartPunctuationPauses)
             .putBoolean("auto_yo_enabled", s.autoYoEnabled)
             .putBoolean("built_in_poetic_dictionary", s.builtInPoeticDictionary)
+            .putBoolean("full_stress_dictionary_enabled", s.fullStressDictionaryEnabled)
             .putString("stress_mode", s.stressMode.name)
+            .putString("dsp_audio_mode", s.dspAudioMode.name)
+            .putBoolean("stage_ambience_enabled", s.stageAmbienceEnabled)
+            .putBoolean("trim_tts_silence", s.trimTtsSilence)
             .apply()
     }
 

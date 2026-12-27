@@ -7,6 +7,8 @@ import com.vsluh.app.tts.TtsController
 class VsluhApplication : Application() {
     lateinit var store: AppStore
         private set
+    lateinit var rustCore: RustCore
+        private set
     lateinit var ttsController: TtsController
         private set
 
@@ -14,9 +16,10 @@ class VsluhApplication : Application() {
         super.onCreate()
         instance = this
         store = AppStore(applicationContext)
+        rustCore = RustCore(applicationContext)
         val initialSettings = store.loadAppSettings()
         val initialRules = store.loadPronunciationRules()
-        ttsController = TtsController(applicationContext).apply {
+        ttsController = TtsController(applicationContext, rustCore).apply {
             initialize(initialSettings, initialRules)
         }
     }

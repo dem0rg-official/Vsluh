@@ -1,0 +1,22 @@
+[package]
+name = "vsluh_core"
+version = "1.3.0"
+edition = "2021"
+description = "Native Rust core for Vsluh Android app: 900k Russian stress dictionary + studio expressive audio DSP & WAV masterer"
+
+[lib]
+name = "vsluh_core"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+android = ["dep:jni"]
+
+[dependencies]
+jni = { version = "0.21", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

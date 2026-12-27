@@ -1,5 +1,6 @@
 package com.vsluh.app.tts
 
+import com.vsluh.app.RustCore
 import com.vsluh.app.model.AppSettings
 import com.vsluh.app.model.PronunciationRule
 import com.vsluh.app.model.StressMode
@@ -75,9 +76,12 @@ object PronunciationEngine {
     }
 
     /**
-     * Automatically restores unambiguous Russian letter "ё" in a full text (for Editor button & TTS).
+     * Automatically restores unambiguous Russian letter "ё" in a full text (using 900k Rust dict + fallback).
      */
-    fun autoRestoreYo(text: String): String {
+    fun autoRestoreYo(text: String, rustCore: RustCore? = null): String {
+        if (rustCore != null && rustCore.isNativeActive) {
+            return rustCore.annotateText(text, RustCore.MODE_YO_ONLY, applyYo = true)
+        }
         val regex = Regex("[\\p{IsCyrillic}]+")
         return regex.replace(text) { match ->
             val raw = match.value
@@ -85,6 +89,29 @@ object PronunciationEngine {
             val yo = YO_DICTIONARY[key]
             if (yo != null) preserveCase(raw, yo) else raw
         }
+    }
+
+    /**
+     * Automatically places Unicode acute stress marks (а́) and ё across a full poem using the 900k Rust dictionary.
+     */
+    fun autoStressTextForDisplay(text: String, rustCore: RustCore?): String {
+        if (rustCore != null && rustCore.isNativeActive) {
+            return rustCore.annotateText(text, RustCore.MODE_UNICODE_ACUTE, applyYo = true)
+        }
+        return autoRestoreYo(text)
+    }
+
+    /**
+     * Returns dictionary-suggested stressed word (e.g. "вечо́р" or "берёза") for the interactive stress picker.
+     */
+    fun lookupSuggestedStress(word: String, rustCore: RustCore?): String? {
+        val clean = stripStressMarks(word.trim())
+        if (clean.length < 2) return null
+        if (rustCore != null && rustCore.isNativeActive) {
+            val annotated = rustCore.annotateText(clean, RustCore.MODE_UNICODE_ACUTE, applyYo = true)
+            if (annotated != clean) return annotated
+        }
+        return BUILTIN_POETIC_RULES[clean.lowercase(RU_LOCALE)]?.let { preserveCase(clean, it) }
     }
 
     /**
@@ -96,6 +123,7 @@ object PronunciationEngine {
         settings: AppSettings,
         userRules: List<PronunciationRule>,
         activeEnginePackage: String,
+        rustCore: RustCore? = null,
     ): PreparedSpeechText {
         if (displayText.isEmpty()) {
             return PreparedSpeechText("", IntArray(1) { 0 })
@@ -141,13 +169,27 @@ object PronunciationEngine {
                 }
                 else -> {
                     var candidate = rawToken
-                    if (settings.autoYoEnabled) {
+                    if (settings.builtInPoeticDictionary) {
+                        val poetic = BUILTIN_POETIC_RULES[cleanLower]
+                        if (poetic != null) candidate = preserveCase(candidate, poetic)
+                    }
+                    // Query full 900,000+ wordform Rust binary dictionary for words without explicit stress yet
+                    if (settings.fullStressDictionaryEnabled &&
+                        rustCore != null &&
+                        rustCore.isNativeActive &&
+                        !hasStressMark(candidate) &&
+                        candidate.none { it == 'ё' || it == 'Ё' }
+                    ) {
+                        val nativeMode = when (effectiveStressMode) {
+                            StressMode.UNICODE_ACUTE -> RustCore.MODE_UNICODE_ACUTE
+                            StressMode.PLUS_BEFORE -> RustCore.MODE_PLUS_BEFORE
+                            StressMode.PHONETIC_BOOST -> RustCore.MODE_PHONETIC_BOOST
+                            StressMode.AUTO -> RustCore.MODE_YO_ONLY
+                        }
+                        candidate = rustCore.annotateText(candidate, nativeMode, applyYo = settings.autoYoEnabled)
+                    } else if (settings.autoYoEnabled && !hasStressMark(candidate)) {
                         val yo = YO_DICTIONARY[cleanLower]
                         if (yo != null) candidate = preserveCase(rawToken, yo)
-                    }
-                    if (settings.builtInPoeticDictionary) {
-                        val poetic = BUILTIN_POETIC_RULES[stripStressMarks(candidate).lowercase(RU_LOCALE)]
-                        if (poetic != null) candidate = preserveCase(candidate, poetic)
                     }
                     processed = candidate
                     isExplicitStressSource = false

@@ -1,5 +1,6 @@
 package com.vsluh.app.tts
 
+import com.vsluh.app.RustCore
 import com.vsluh.app.model.*
 
 data class ProsodyClause(
@@ -49,6 +50,7 @@ object ProsodyEngine {
         lineMood: LineMood,
         userRules: List<PronunciationRule>,
         activeEnginePackage: String,
+        rustCore: RustCore? = null,
     ): LineProsodyPlan {
         val persona = settings.voicePersona
         val effectiveExpression = settings.expressionStyle
@@ -175,6 +177,7 @@ object ProsodyEngine {
                 settings = settings,
                 userRules = userRules,
                 activeEnginePackage = activeEnginePackage,
+                rustCore = rustCore,
             )
 
             ProsodyClause(

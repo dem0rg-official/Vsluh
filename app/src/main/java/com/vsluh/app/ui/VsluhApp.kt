@@ -213,6 +213,7 @@ fun VsluhApp(
                         EditorScreen(
                             initial = screen.document,
                             isNew = screen.isNew,
+                            rustCore = ttsController.rustCore,
                             onSave = { saved ->
                                 val exists = documents.any { it.id == saved.id }
                                 val next = if (exists) {
@@ -241,6 +242,7 @@ fun VsluhApp(
                         SettingsScreen(
                             settings = appSettings,
                             ttsState = ttsState,
+                            rustCore = ttsController.rustCore,
                             pronunciationRules = pronunciationRules,
                             onUpdate = onSettingsChange,
                             onSavePronunciationRule = { word, repl -> savePronunciationRule(word, repl) },

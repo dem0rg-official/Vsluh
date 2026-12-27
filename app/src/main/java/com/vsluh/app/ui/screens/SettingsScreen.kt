@@ -23,6 +23,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.vsluh.app.RustCore
 import com.vsluh.app.model.*
 import com.vsluh.app.tts.PronunciationEngine
 import com.vsluh.app.tts.TtsController
@@ -36,6 +37,7 @@ import dev.chrisbanes.haze.hazeSource
 fun SettingsScreen(
     settings: AppSettings,
     ttsState: TtsUiState,
+    rustCore: RustCore,
     pronunciationRules: List<PronunciationRule>,
     onUpdate: (AppSettings) -> Unit,
     onSavePronunciationRule: (word: String, replacement: String) -> Unit,
@@ -403,13 +405,85 @@ fun SettingsScreen(
                         checked = settings.smartPunctuationPauses,
                         onCheckedChange = { onUpdate(settings.copy(smartPunctuationPauses = it)) },
                     )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Студийный звук (Rust DSP)", style = MaterialTheme.typography.labelLarge)
+                        StatusPill(
+                            text = if (rustCore.isNativeActive) "Rust активен" else "Fallback",
+                            containerColor = if (rustCore.isNativeActive) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = if (rustCore.isNativeActive) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        DspAudioMode.entries.forEach { dm ->
+                            FilterChip(
+                                selected = settings.dspAudioMode == dm,
+                                onClick = {
+                                    haptic()
+                                    onUpdate(settings.copy(dspAudioMode = dm))
+                                },
+                                label = { Text(dm.label, maxLines = 1, softWrap = false) },
+                            )
+                        }
+                    }
+                    Text(
+                        settings.dspAudioMode.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    SettingsSwitchRow(
+                        title = "Объём зала (мягкая реверберация)",
+                        subtitle = "Убирает «сухой телефонный» оттенок TTS — тёплое звучание сцены",
+                        checked = settings.stageAmbienceEnabled,
+                        onCheckedChange = { onUpdate(settings.copy(stageAmbienceEnabled = it)) },
+                    )
+                    SettingsSwitchRow(
+                        title = "Обрезать лишние паузы TTS",
+                        subtitle = "Убирает пустую тишину в начале/конце фраз для живого ритма стиха",
+                        checked = settings.trimTtsSilence,
+                        onCheckedChange = { onUpdate(settings.copy(trimTtsSilence = it)) },
+                    )
                 }
 
                 // 3. Russian Stress & Pronunciation Dictionary
                 SettingsSectionCard(title = "Ударения и произношение", icon = Icons.Rounded.Spellcheck) {
+                    if (rustCore.isNativeActive && rustCore.dictionaryEntryCount > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Бинарный словарь Rust готов",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            StatusPill(
+                                text = "${rustCore.dictionaryEntryCount / 1000}K словоформ",
+                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            )
+                        }
+                    }
+                    SettingsSwitchRow(
+                        title = "Полный словарь ударений (Rust, 900K)",
+                        subtitle = "Автоматическая расстановка ударений и «ё» по 900 000+ русским словоформам",
+                        checked = settings.fullStressDictionaryEnabled,
+                        onCheckedChange = { onUpdate(settings.copy(fullStressDictionaryEnabled = it)) },
+                    )
                     SettingsSwitchRow(
                         title = "Авто-ёфикация (е → ё)",
-                        subtitle = "Автоматически подставляет «ё» при озвучке (еще → ещё, береза → берёза)",
+                        subtitle = "Восстанавливает букву «ё» при озвучке (работает даже в Google TTS)",
                         checked = settings.autoYoEnabled,
                         onCheckedChange = { onUpdate(settings.copy(autoYoEnabled = it)) },
                     )
